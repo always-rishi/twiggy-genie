@@ -6,7 +6,7 @@ import { q, tx, type QueryFn } from "./db.js";
 export const HIGH_VALUE = 2000, TTL_MS = 5 * 60_000;
 export const SESSION_TTL_MS = Number(process.env.SESSION_TTL_HOURS ?? 168) * 3600_000;
 export const CANONICAL_ALLERGENS = ["peanut", "tree_nut", "dairy", "gluten", "soy", "egg", "shellfish"] as const;
-const ALLERGEN_ALIASES: Record<string, string | string[]> = {
+export const ALLERGEN_ALIASES: Record<string, string | string[]> = {
   peanut: "peanut", peanuts: "peanut", groundnut: "peanut", groundnuts: "peanut",
   tree_nut: "tree_nut", tree_nuts: "tree_nut", treenut: "tree_nut", treenuts: "tree_nut",
   cashew: "tree_nut", cashews: "tree_nut", almond: "tree_nut", almonds: "tree_nut",

@@ -25,10 +25,20 @@
 - [ ] Verify in Claude Desktop or Cursor
 - [ ] Elicitation for approval where supported
 ## 5. Genie (M4, G1)
-- [ ] Next.js chat with streaming and tool trace
-- [ ] Live cart panel
-- [ ] Confirm button and typed "yes", handled by server code
-- [ ] Multi-turn edits and clarifying questions
+### 5a. Core, screens, streaming & tool trace
+- [x] Shared `createMcpServer`, in-process MCP client, `place_order` withheld from model
+- [x] `GEMINI_MODEL` required, server-side conversation history, deterministic constraint injection & follow-up context
+- [x] Express conversation/chat SSE routes (session, CSRF, rate limit, step cap)
+- [x] Next.js `web/` app (`/signup`, `/login`, `/profile`, `/tokens`, `/chat` with streaming & tool trace)
+- [x] Verify streaming works through Next.js rewrite
+- [x] Mock-model tests for 5a
+### 5b. Cart panel, confirmation & multi-turn
+- [ ] Live cart panel alongside `/chat` with qty controls and `Preview` / `Confirm` buttons
+- [ ] Server-owned `place_order` via Confirm button or clear standalone `"yes"` (reject `"yes but change it"` etc.)
+- [ ] Stale `"yes"`: places an order only if the preview was the last thing shown; any other message or assistant turn clears `pending_preview`
+- [ ] Render the preview card strictly from the `preview_order` result, never from model text
+- [ ] Two-step explicit confirmation above ₹2,000
+- [ ] Post-placement order status card (track & cancel) and multi-turn mock-model tests
 ## 6. Evals (M6)
 - [ ] `npm run eval`, fixed clock, fresh user per intent
 - [ ] Metrics and traces; results in README

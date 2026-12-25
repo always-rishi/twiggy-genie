@@ -52,6 +52,27 @@ const MIGRATIONS: Array<{ version: number; sql: string[] }> = [
       `create table if not exists cart_exclusions(user_id uuid primary key references users(id), allergens text[] not null default '{}')`,
     ],
   },
+  {
+    version: 3,
+    sql: [
+      `create table if not exists conversations(
+        id uuid primary key,
+        user_id uuid not null references users(id),
+        constraints jsonb not null default '{}'::jsonb,
+        pending_preview jsonb,
+        created_at float8 not null,
+        updated_at float8 not null
+      )`,
+      `create table if not exists messages(
+        id uuid primary key,
+        conversation_id uuid not null references conversations(id),
+        role text not null,
+        content text not null,
+        trace jsonb,
+        created_at float8 not null
+      )`,
+    ],
+  },
 ];
 
 export async function migrate() {

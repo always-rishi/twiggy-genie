@@ -1,6 +1,6 @@
 # Architecture
 
-Status: the service layer, MCP server, token endpoint, accounts (auth/profile/revocable tokens), REST commerce API, migrations and database are built. Genie and evals are planned.
+Status: the service layer, MCP server, token endpoint, accounts, REST commerce API, Genie 5a (in-process MCP agent, SSE streaming, Next.js screens & tool trace), migrations and database are built. Genie 5b (live cart panel, confirmation & multi-turn polish) and evals are planned.
 
 ```mermaid
 flowchart LR
@@ -28,6 +28,8 @@ TypeScript, Express, official MCP SDK, zod, Neon Postgres (PGlite without `DATAB
 | cart_exclusions | Request-level excluded allergens accumulated until the cart is emptied |
 | previews | Confirmation id, user, cart hash, total, expiry, used, stored `exclude_allergens` |
 | orders | User, restaurant, items, total, created time, cancelled |
+| conversations | User, persisted `constraints` (`max_total`, `exclude_allergens`), `pending_preview` |
+| messages | Conversation history (`role`, `content`, tool `trace`) |
 
 ## Key decisions
 **One rules layer.** Prompts can be ignored or injected; code in `service.ts` cannot be talked out of a check.
