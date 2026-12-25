@@ -1,0 +1,55 @@
+# Architecture
+
+Status: the service layer, MCP server, token endpoint and database are built. REST routes, accounts, Genie and evals are planned.
+
+```mermaid
+flowchart LR
+  C[Claude, Cursor, Inspector] -->|MCP + bearer token| M[MCP /mcp]
+  U[Browser] --> G[Genie, planned]
+  G -->|MCP| M
+  G -->|login, confirm| A[REST API, planned]
+  M --> S[service.ts: rules]
+  A --> S
+  S --> D[(Postgres)]
+```
+
+## Stack
+TypeScript, Express, official MCP SDK, zod, Neon Postgres (PGlite without `DATABASE_URL`). Planned: Next.js, Vercel AI SDK, Gemini or Groq.
+
+## Data model
+| Table | Holds |
+|---|---|
+| restaurants, dishes | Seeded catalogue |
+| users | Token hash, diet, allergens, city, budget, coordinates |
+| cart_items | Quantity per user and dish |
+| previews | Confirmation id, user, cart hash, total, expiry, used |
+| orders | User, restaurant, items, total, created time, cancelled |
+
+Planned: email and password hash, sessions, a separate revocable token table.
+
+## Key decisions
+**One rules layer.** Prompts can be ignored or injected; code in `service.ts` cannot be talked out of a check.
+
+**Confirmation id.** `preview_order` stores a random id with a hash of the cart, for 5 minutes. `place_order` consumes it in one atomic update, so it works once and only for that user and cart.
+
+**Approval.** The id proves a preview happened, not that a human agreed. In Genie (planned), the model gets no `place_order`; server code calls it after the user's click or "yes". External clients rely on their own approval prompt; `acknowledged_total` can be filled in by the model.
+
+**Injection.** Descriptions are never loaded. Names are returned as data. No tool changes the address.
+
+**Ask or act (planned).** Ask one question only when a missing detail would change the order. Otherwise act and state assumptions.
+
+**Simulator.** Status is derived from elapsed time, so no timers and it survives restarts.
+
+**ETA.** Prep time plus straight-line distance at 20 km/h.
+
+## MCP transport
+Stateless Streamable HTTP: a new server and transport per POST, bound to the authenticated user.
+
+## Known gaps
+- Order placement is not one transaction: a failure after consuming the id needs a new preview.
+- Concurrent adds could mix two restaurants in a cart.
+- The token endpoint has no rate limit.
+- Not yet verified on Neon or in a desktop MCP client.
+
+## Planned evals
+Fresh user per intent, fixed clock, scored from database state and tool traces.
