@@ -21,7 +21,8 @@
 ## 3. Commerce API (M2)
 - [x] REST routes reusing `service.ts`
 ## 4. MCP check (M3)
-- [ ] Verify in MCP Inspector, then Claude Desktop or Cursor
+- [x] Verify in MCP Inspector
+- [ ] Verify in Claude Desktop or Cursor
 - [ ] Elicitation for approval where supported
 ## 5. Genie (M4, G1)
 - [ ] Next.js chat with streaming and tool trace

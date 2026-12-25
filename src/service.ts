@@ -192,7 +192,7 @@ export function violation(d: any, u: any): string | null {
   if (hit.length) return `contains your allergen: ${hit.join(", ")}`;
   const ok = u.diet === "nonveg" || (u.diet === "veg" && d.veg_type === "veg") ||
     (u.diet === "eggetarian" && d.veg_type !== "nonveg") || (u.diet === "jain" && d.veg_type === "veg" && d.jain_friendly);
-  return ok ? null : `not allowed for a ${u.diet} diet`;
+  return ok ? null : `is not allowed for a ${u.diet} diet`;
 }
 export function isOpen(r: any) {
   const ist = new Date(now() + 330 * 60_000);
@@ -286,14 +286,14 @@ export async function addToCart(u: any, dishId: string, quantity: number, mode: 
     if (!d) fail("No such dish");
     const eff = withExclusions(fresh, cartExcl);
     const bad = violation(d, eff);
-    if (bad) fail(`${d.name} is ${bad}`);
+    if (bad) fail(`${d.name} ${bad}`);
     await orderable(fresh, d.restaurant_id, run);
     const existing = await rows(fresh, run);
     if (existing.some((x) => x.restaurant_id !== d.restaurant_id)) fail("Cart has items from another restaurant. Remove them first.");
     if (extra.length) {
       for (const x of existing) {
         const xb = violation(x, eff);
-        if (xb) fail(`${x.name} is ${xb}`);
+        if (xb) fail(`${x.name} ${xb}`);
       }
     }
     if (cartExcl.length) await setCartExclusions(fresh.id, cartExcl, run);
@@ -305,7 +305,7 @@ export async function addToCart(u: any, dishId: string, quantity: number, mode: 
 async function checked(u: any, run: QueryFn = q) {
   const items = await rows(u, run);
   if (!items.length) fail("Cart is empty");
-  for (const d of items) { const bad = violation(d, u); if (bad) fail(`${d.name} is ${bad}`); }
+  for (const d of items) { const bad = violation(d, u); if (bad) fail(`${d.name} ${bad}`); }
   const r = await orderable(u, items[0].restaurant_id, run);
   return { items, r, total: items.reduce((s, d) => s + d.price * d.qty, 0), hash: sha(JSON.stringify(items.map((d) => [d.id, d.qty, d.price]))) };
 }

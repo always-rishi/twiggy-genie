@@ -128,7 +128,7 @@ test("all diets and allergen checks at search, menu, add, preview, and place", a
   assert.equal(s.violation(nonJainVeg, vegU), null);
   assert.ok(s.violation(eggDish, vegU));
   assert.ok(s.violation(nonvegDish, vegU));
-  await assert.rejects(() => s.addToCart(vegU, eggDish.id, 1, "add"), /veg/i);
+  await assert.rejects(() => s.addToCart(vegU, eggDish.id, 1, "add"), (e: any) => /is not allowed for a veg diet$/.test(e.message));
 
   const eggU = await makeUser({ diet: "eggetarian" });
   assert.equal(s.violation(nonJainVeg, eggU), null);
@@ -139,7 +139,7 @@ test("all diets and allergen checks at search, menu, add, preview, and place", a
 
   const nonvegAllergic = await makeUser({ diet: "nonveg", allergens: ["peanut"] });
   assert.ok(s.violation(peanutNonveg, nonvegAllergic));
-  await assert.rejects(() => s.addToCart(nonvegAllergic, peanutNonveg.id, 1, "add"), /peanut/i);
+  await assert.rejects(() => s.addToCart(nonvegAllergic, peanutNonveg.id, 1, "add"), (e: any) => /contains your allergen: peanut$/.test(e.message) && !/is contains/.test(e.message));
 
   // Re-check at preview & place using fresh DB profile even if caller holds a stale user object
   const changed = await makeUser({ diet: "nonveg" });
