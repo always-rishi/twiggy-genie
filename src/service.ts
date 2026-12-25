@@ -6,13 +6,22 @@ import { q, tx, type QueryFn } from "./db.js";
 export const HIGH_VALUE = 2000, TTL_MS = 5 * 60_000;
 export const SESSION_TTL_MS = Number(process.env.SESSION_TTL_HOURS ?? 168) * 3600_000;
 export const CANONICAL_ALLERGENS = ["peanut", "tree_nut", "dairy", "gluten", "soy", "egg", "shellfish"] as const;
-const ALLERGEN_ALIASES: Record<string, string> = {
-  peanut: "peanut", peanuts: "peanut",
+const ALLERGEN_ALIASES: Record<string, string | string[]> = {
+  peanut: "peanut", peanuts: "peanut", groundnut: "peanut", groundnuts: "peanut",
   tree_nut: "tree_nut", tree_nuts: "tree_nut", treenut: "tree_nut", treenuts: "tree_nut",
-  dairy: "dairy", gluten: "gluten",
-  soy: "soy", soya: "soy",
+  cashew: "tree_nut", cashews: "tree_nut", almond: "tree_nut", almonds: "tree_nut",
+  walnut: "tree_nut", walnuts: "tree_nut", pistachio: "tree_nut", pistachios: "tree_nut",
+  hazelnut: "tree_nut", hazelnuts: "tree_nut",
+  nut: ["peanut", "tree_nut"], nuts: ["peanut", "tree_nut"],
+  dairy: "dairy", milk: "dairy", lactose: "dairy", cheese: "dairy", butter: "dairy",
+  ghee: "dairy", cream: "dairy", curd: "dairy", yogurt: "dairy", yoghurt: "dairy",
+  gluten: "gluten", wheat: "gluten", maida: "gluten", barley: "gluten", rye: "gluten",
+  soy: "soy", soya: "soy", soybean: "soy", soybeans: "soy", tofu: "soy",
   egg: "egg", eggs: "egg",
-  shellfish: "shellfish", shellfishes: "shellfish",
+  shellfish: "shellfish", shellfishes: "shellfish", prawn: "shellfish", prawns: "shellfish",
+  shrimp: "shellfish", shrimps: "shellfish", crab: "shellfish", crabs: "shellfish",
+  lobster: "shellfish", lobsters: "shellfish", mussel: "shellfish", mussels: "shellfish",
+  clam: "shellfish", clams: "shellfish", oyster: "shellfish", oysters: "shellfish",
 };
 const SPEED_KMPH = 20, STEP_MS = Number(process.env.SIM_STEP_SEC ?? 60) * 1000;
 const STATUSES = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
@@ -25,17 +34,18 @@ export class RuleError extends Error {
 }
 const fail = (m: string, status = 400): never => { throw new RuleError(m, status); };
 
-export function normalizeAllergens(list: string[], strict: boolean): string[] {
+export function normalizeAllergens(list: string[]): string[] {
   const out = new Set<string>();
   for (const raw of list) {
     const key = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
     const mapped = ALLERGEN_ALIASES[key];
-    if (mapped) out.add(mapped);
-    else if (strict) fail(`Unknown allergen: ${raw}`);
-    else if (key) out.add(key);
+    if (!mapped) fail(`Unknown allergen: ${raw}`);
+    for (const a of Array.isArray(mapped) ? mapped : [mapped]) out.add(a);
   }
   return [...out];
 }
+const withExclusions = (u: any, extra?: string[]) =>
+  extra?.length ? { ...u, allergens: [...new Set([...u.allergens, ...extra])] } : u;
 export const publicUser = (u: any) => ({
   id: u.id as string,
   email: (u.email ?? null) as string | null,
@@ -62,7 +72,7 @@ async function createSession(userId: string, run: QueryFn = q) {
 }
 
 export async function createUser(p: { diet: string; allergens: string[]; city: string; budget?: number }) {
-  const allergens = normalizeAllergens(p.allergens, false);
+  const allergens = normalizeAllergens(p.allergens);
   const c = await cityCenter(p.city);
   const token = randomBytes(32).toString("hex");
   const userId = randomUUID();
@@ -80,7 +90,7 @@ export const authenticate = async (token: string) =>
 export async function signup(p: { email: string; password: string; diet: string; allergens: string[]; city: string; budget?: number; address?: string; lat?: number; lng?: number }) {
   if (Buffer.byteLength(p.password, "utf8") > 72) fail("Password must be at most 72 bytes");
   const email = p.email.trim().toLowerCase();
-  const allergens = normalizeAllergens(p.allergens, true);
+  const allergens = normalizeAllergens(p.allergens);
   const center = await cityCenter(p.city);
   const lat = p.lat ?? center.lat, lng = p.lng ?? center.lng;
   const hash = await bcrypt.hash(p.password, 10);
@@ -139,7 +149,7 @@ export async function updateProfile(
   u: any,
   patch: { diet?: string; allergens?: string[]; city?: string; budget?: number | null; address?: string; lat?: number; lng?: number }
 ) {
-  const nextAllergensNorm = patch.allergens !== undefined ? normalizeAllergens(patch.allergens, true) : undefined;
+  const nextAllergensNorm = patch.allergens !== undefined ? normalizeAllergens(patch.allergens) : undefined;
   return tx(async (run) => {
     const cur = await lockUser(u, run);
     const nextDiet = patch.diet ?? cur.diet;
@@ -198,26 +208,28 @@ export function eta(r: any, u: any, prep: number) {
 const view = (d: any) => ({ dish_id: d.id, name: d.name, price: d.price, spice_level: d.spice_level, veg_type: d.veg_type, allergens: d.allergens, rating: d.rating });
 
 export async function search(u: any, f: any) {
-  const rs = await q("select * from restaurants where city=$1", [u.city]);
-  const ds = await q("select d.* from dishes d join restaurants r on r.id=d.restaurant_id where r.city=$1 order by d.rating desc, d.price", [u.city]);
+  const eff = withExclusions(u, f.exclude_allergens?.length ? normalizeAllergens(f.exclude_allergens) : undefined);
+  const rs = await q("select * from restaurants where city=$1", [eff.city]);
+  const ds = await q("select d.* from dishes d join restaurants r on r.id=d.restaurant_id where r.city=$1 order by d.rating desc, d.price", [eff.city]);
   const query = f.query?.toLowerCase();
   return rs.filter((r) => isOpen(r) && (!f.cuisine || r.cuisine.toLowerCase() === f.cuisine.toLowerCase()) && r.rating >= (f.min_rating ?? 0))
     .flatMap((r) => {
       const restMatch = !query || r.name.toLowerCase().includes(query);
-      const match = ds.filter((d) => d.restaurant_id === r.id && !violation(d, u) &&
+      const match = ds.filter((d) => d.restaurant_id === r.id && !violation(d, eff) &&
         (restMatch || d.name.toLowerCase().includes(query)) &&
         (!f.veg_only || d.veg_type === "veg") && d.price <= (f.max_price ?? Infinity) &&
         d.spice_level >= (f.min_spice ?? 0) && d.spice_level <= (f.max_spice ?? 5) &&
-        eta(r, u, d.prep_minutes) <= (f.max_eta_minutes ?? Infinity));
+        eta(r, eff, d.prep_minutes) <= (f.max_eta_minutes ?? Infinity));
       return match.length ? [{ restaurant_id: r.id, name: r.name, cuisine: r.cuisine, rating: r.rating,
-        dishes: match.slice(0, 3).map((d) => ({ ...view(d), eta_minutes: eta(r, u, d.prep_minutes) })) }] : [];
+        dishes: match.slice(0, 3).map((d) => ({ ...view(d), eta_minutes: eta(r, eff, d.prep_minutes) })) }] : [];
     }).sort((a, b) => b.rating - a.rating).slice(0, 10);
 }
-export async function menu(u: any, id: string) {
-  const [r] = await q("select * from restaurants where id=$1 and city=$2", [id, u.city]);
+export async function menu(u: any, id: string, excludeAllergens?: string[]) {
+  const eff = withExclusions(u, excludeAllergens?.length ? normalizeAllergens(excludeAllergens) : undefined);
+  const [r] = await q("select * from restaurants where id=$1 and city=$2", [id, eff.city]);
   if (!r) fail("No such restaurant in your city");
   const ds = await q("select * from dishes where restaurant_id=$1 order by id", [id]);
-  const safe = ds.filter((d) => !violation(d, u));
+  const safe = ds.filter((d) => !violation(d, eff));
   return { restaurant_id: r.id, name: r.name, open: isOpen(r), dishes: safe.map(view), hidden_for_safety: ds.length - safe.length };
 }
 
@@ -225,6 +237,20 @@ async function lockUser(u: any, run: QueryFn) {
   const [fresh] = await run("select * from users where id=$1 for update", [u.id]);
   if (!fresh) fail("User not found", 404);
   return fresh;
+}
+async function getCartExclusions(userId: string, run: QueryFn): Promise<string[]> {
+  const [row] = await run("select allergens from cart_exclusions where user_id=$1", [userId]);
+  return row?.allergens ?? [];
+}
+async function setCartExclusions(userId: string, allergens: string[], run: QueryFn) {
+  if (!allergens.length) {
+    await run("delete from cart_exclusions where user_id=$1", [userId]);
+    return;
+  }
+  await run(
+    "insert into cart_exclusions(user_id, allergens) values($1,$2) on conflict(user_id) do update set allergens=excluded.allergens",
+    [userId, allergens]
+  );
 }
 const rows = (u: any, run: QueryFn = q) => run("select d.*, c.qty from cart_items c join dishes d on d.id=c.dish_id where c.user_id=$1 order by d.id", [u.id]);
 const cartView = (u: any, ds: any[]) => {
@@ -242,20 +268,35 @@ async function orderable(u: any, restaurantId: string, run: QueryFn = q) {
   if (!isOpen(r)) fail("That restaurant is closed");
   return r;
 }
-export async function addToCart(u: any, dishId: string, quantity: number, mode: "add" | "set") {
+export async function addToCart(u: any, dishId: string, quantity: number, mode: "add" | "set", excludeAllergens?: string[]) {
+  const extra = excludeAllergens?.length ? normalizeAllergens(excludeAllergens) : [];
   return tx(async (run) => {
     const fresh = await lockUser(u, run);
+    const prevExcl = await getCartExclusions(fresh.id, run);
+    const cartExcl = [...new Set([...prevExcl, ...extra])];
     if (mode === "set" && quantity === 0) {
       await run("delete from cart_items where user_id=$1 and dish_id=$2", [fresh.id, dishId]);
-      return cart(fresh, run);
+      const remaining = await rows(fresh, run);
+      if (!remaining.length) await run("delete from cart_exclusions where user_id=$1", [fresh.id]);
+      else if (extra.length) await setCartExclusions(fresh.id, cartExcl, run);
+      return cartView(fresh, remaining);
     }
     if (quantity < 1) fail("Quantity must be at least 1");
     const [d] = await run("select * from dishes where id=$1", [dishId]);
     if (!d) fail("No such dish");
-    const bad = violation(d, fresh);
+    const eff = withExclusions(fresh, cartExcl);
+    const bad = violation(d, eff);
     if (bad) fail(`${d.name} is ${bad}`);
     await orderable(fresh, d.restaurant_id, run);
-    if ((await rows(fresh, run)).some((x) => x.restaurant_id !== d.restaurant_id)) fail("Cart has items from another restaurant. Remove them first.");
+    const existing = await rows(fresh, run);
+    if (existing.some((x) => x.restaurant_id !== d.restaurant_id)) fail("Cart has items from another restaurant. Remove them first.");
+    if (extra.length) {
+      for (const x of existing) {
+        const xb = violation(x, eff);
+        if (xb) fail(`${x.name} is ${xb}`);
+      }
+    }
+    if (cartExcl.length) await setCartExclusions(fresh.id, cartExcl, run);
     await run(`insert into cart_items values($1,$2,$3) on conflict(user_id,dish_id) do update set qty=${mode === "add" ? "cart_items.qty+" : ""}excluded.qty`, [fresh.id, dishId, quantity]);
     return cart(fresh, run);
   });
@@ -268,29 +309,40 @@ async function checked(u: any, run: QueryFn = q) {
   const r = await orderable(u, items[0].restaurant_id, run);
   return { items, r, total: items.reduce((s, d) => s + d.price * d.qty, 0), hash: sha(JSON.stringify(items.map((d) => [d.id, d.qty, d.price]))) };
 }
-export async function preview(u: any, maxTotal?: number) {
+export async function preview(u: any, maxTotal?: number, excludeAllergens?: string[]) {
+  const extra = excludeAllergens?.length ? normalizeAllergens(excludeAllergens) : [];
   return tx(async (run) => {
     const fresh = await lockUser(u, run);
-    const c = await checked(fresh, run);
+    const prevExcl = await getCartExclusions(fresh.id, run);
+    const effectiveExcl = [...new Set([...prevExcl, ...extra])];
+    const c = await checked(withExclusions(fresh, effectiveExcl), run);
     if (maxTotal != null && c.total > maxTotal) fail(`Total ₹${c.total} exceeds the limit of ₹${maxTotal}`);
+    if (effectiveExcl.length) await setCartExclusions(fresh.id, effectiveExcl, run);
     const id = randomUUID();
-    await run("insert into previews(id,user_id,cart_hash,total,expires_at) values($1,$2,$3,$4,$5)", [id, fresh.id, c.hash, c.total, now() + TTL_MS]);
+    await run("insert into previews(id,user_id,cart_hash,total,expires_at,exclude_allergens) values($1,$2,$3,$4,$5,$6)",
+      [id, fresh.id, c.hash, c.total, now() + TTL_MS, effectiveExcl]);
     return { confirmation_id: id, ...cartView(fresh, c.items), eta_minutes: eta(c.r, fresh, Math.max(...c.items.map((d) => d.prep_minutes))),
-      needs_high_value_ack: c.total > HIGH_VALUE, expires_in_seconds: TTL_MS / 1000 };
+      needs_high_value_ack: c.total > HIGH_VALUE, expires_in_seconds: TTL_MS / 1000, exclude_allergens: effectiveExcl };
   });
 }
 export async function place(u: any, id: string, ack?: number) {
   return tx(async (run) => {
     const fresh = await lockUser(u, run);
     const c = await checked(fresh, run);
+    const [pv] = await run("select * from previews where id::text=$1 and user_id=$2 and not used and expires_at>$3", [id, fresh.id, now()]);
+    if (!pv || pv.cart_hash !== c.hash) fail("Invalid, expired, used or outdated confirmation id. Call preview_order again.");
+    const cartExcl = await getCartExclusions(fresh.id, run);
+    const combinedExcl = [...new Set([...cartExcl, ...(pv.exclude_allergens ?? [])])];
+    if (combinedExcl.length) await checked(withExclusions(fresh, combinedExcl), run);
     if (c.total > HIGH_VALUE && ack !== c.total) fail(`Total ₹${c.total} is above ₹${HIGH_VALUE}. Ask the user again, then pass acknowledged_total=${c.total}.`);
     // Atomic within the transaction so an id can never be used twice and rolls back on failure.
-    const [p] = await run("update previews set used=true where id::text=$1 and user_id=$2 and cart_hash=$3 and not used and expires_at>$4 returning id", [id, fresh.id, c.hash, now()]);
+    const [p] = await run("update previews set used=true where id=$1 and user_id=$2 and cart_hash=$3 and not used and expires_at>$4 returning id", [pv.id, fresh.id, c.hash, now()]);
     if (!p) fail("Invalid, expired, used or outdated confirmation id. Call preview_order again.");
     const orderId = randomUUID();
     await run("insert into orders(id,user_id,restaurant_id,items,total,created_at) values($1,$2,$3,$4,$5,$6)",
       [orderId, fresh.id, c.r.id, JSON.stringify(c.items.map((d) => ({ dish_id: d.id, qty: d.qty }))), c.total, now()]);
     await run("delete from cart_items where user_id=$1", [fresh.id]);
+    await run("delete from cart_exclusions where user_id=$1", [fresh.id]);
     return track(fresh, orderId, run);
   });
 }

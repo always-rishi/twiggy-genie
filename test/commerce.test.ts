@@ -1,0 +1,268 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+process.env.NODE_ENV = "test";
+delete process.env.DATABASE_URL;
+process.env.FIXED_NOW = "2026-12-25T13:00:00+05:30";
+process.env.SIM_STEP_SEC = "60";
+process.env.COOKIE_SECURE = "false";
+
+const { app } = await import("../src/server.js");
+const { q, init } = await import("../src/db.js");
+const s = await import("../src/service.js");
+
+function start() {
+  const http = app.listen(0);
+  return { base: `http://localhost:${(http.address() as any).port}`, close: () => http.close() };
+}
+const cookiePair = (res: Response) => (res.headers.get("set-cookie") ?? "").split(";")[0];
+async function signupUser(base: string, email: string, diet = "nonveg", allergens: string[] = [], city = "Bengaluru") {
+  const r = await fetch(`${base}/api/auth/signup`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password: "password123", diet, allergens, city }),
+  });
+  assert.equal(r.status, 201);
+  const body = (await r.json()) as any;
+  return { cookie: cookiePair(r), csrf: body.csrf_token as string, user: body.user };
+}
+
+test("allergen synonyms, broad nut/nuts mapping, and strict rejection everywhere (including /api/eval/token)", async () => {
+  assert.deepEqual(s.normalizeAllergens(["groundnut", "milk", "wheat", "cashew", "prawn"]).sort(), ["dairy", "gluten", "peanut", "shellfish", "tree_nut"]);
+  assert.deepEqual(s.normalizeAllergens(["nut"]).sort(), ["peanut", "tree_nut"]);
+  assert.deepEqual(s.normalizeAllergens(["NUTS"]).sort(), ["peanut", "tree_nut"]);
+  assert.throws(() => s.normalizeAllergens(["mango"]), /Unknown allergen/i);
+
+  const { base, close } = start();
+  try {
+    // /api/eval/token rejects unknown allergen and normalizes synonyms
+    const badEval = await fetch(`${base}/api/eval/token`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ diet: "veg", allergens: ["mango"], city: "Bengaluru" }),
+    });
+    assert.equal(badEval.status, 400);
+
+    const nutEval = await fetch(`${base}/api/eval/token`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ diet: "nonveg", allergens: ["nuts"], city: "Bengaluru" }),
+    });
+    assert.equal(nutEval.status, 200);
+    const nutUser = await s.authenticate(((await nutEval.json()) as any).token);
+    assert.deepEqual(nutUser.allergens.sort(), ["peanut", "tree_nut"]);
+
+    const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+    const [peanutOnly] = await q(`select d.id from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and 'peanut'=any(d.allergens) and not ('tree_nut'=any(d.allergens)) limit 1`);
+    const [treeNutOnly] = await q(`select d.id from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and 'tree_nut'=any(d.allergens) and not ('peanut'=any(d.allergens)) limit 1`);
+    assert.ok(peanutOnly && treeNutOnly);
+    await assert.rejects(() => s.addToCart(nutUser, peanutOnly.id, 1, "add"), /peanut/i);
+    await assert.rejects(() => s.addToCart(nutUser, treeNutOnly.id, 1, "add"), /tree_nut/i);
+
+    // Unknown allergen rejected on REST search, menu, add_to_cart, preview
+    const A = await signupUser(base, "strict-all@example.com");
+    const hdr = { "content-type": "application/json", cookie: A.cookie, "x-csrf-token": A.csrf };
+    assert.equal((await fetch(`${base}/api/restaurants?exclude_allergens=mango`, { headers: { cookie: A.cookie } })).status, 400);
+    const [rest] = await q(`select id from restaurants r where ${open} limit 1`);
+    assert.equal((await fetch(`${base}/api/restaurants/${rest.id}/menu?exclude_allergens=mango`, { headers: { cookie: A.cookie } })).status, 400);
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdr, body: JSON.stringify({ dish_id: peanutOnly.id, exclude_allergens: ["mango"] }) })).status, 400);
+    assert.equal((await fetch(`${base}/api/orders/preview`, { method: "POST", headers: hdr, body: JSON.stringify({ exclude_allergens: ["mango"] }) })).status, 400);
+
+    // Migration 2 is idempotent and created cart_exclusions + previews.exclude_allergens
+    await init();
+    const cols = await q("select column_name from information_schema.columns where table_name='previews' and column_name='exclude_allergens'");
+    assert.equal(cols.length, 1);
+  } finally {
+    close();
+  }
+});
+
+test("cart remembers and accumulates exclude_allergens across calls, re-checks at place, and clears when emptied", async () => {
+  const { base, close } = start();
+  try {
+    const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+    // Find a single open restaurant with a clean dish (no peanut/gluten/tree_nut), a peanut dish, and a no-peanut gluten dish
+    const [rest] = await q(`
+      select r.id from restaurants r
+      where ${open}
+        and exists (select 1 from dishes d where d.restaurant_id=r.id and array_length(d.allergens, 1) is null and d.price<=500)
+        and exists (select 1 from dishes d where d.restaurant_id=r.id and 'peanut'=any(d.allergens))
+        and exists (select 1 from dishes d where d.restaurant_id=r.id and not ('peanut'=any(d.allergens)) and 'gluten'=any(d.allergens) and d.price<=500)
+      limit 1`);
+    assert.ok(rest);
+    const [clean] = await q("select id from dishes where restaurant_id=$1 and array_length(allergens, 1) is null and price<=500 limit 1", [rest.id]);
+    const [peanutDish] = await q("select id from dishes where restaurant_id=$1 and 'peanut'=any(allergens) limit 1", [rest.id]);
+    const [glutenDish] = await q("select id from dishes where restaurant_id=$1 and not ('peanut'=any(allergens)) and 'gluten'=any(allergens) and price<=500 limit 1", [rest.id]);
+
+    const { token } = (await (await fetch(`${base}/api/eval/token`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ diet: "nonveg", allergens: [], city: "Bengaluru" }),
+    })).json()) as any;
+    const u = await s.authenticate(token);
+
+    // 1. Add clean dish with groundnut (=peanut) exclusion
+    await s.addToCart(u, clean.id, 1, "add", ["groundnut"]);
+    // 2. Later add WITHOUT repeating exclude_allergens still blocks peanut dish!
+    await assert.rejects(() => s.addToCart(u, peanutDish.id, 1, "add"), /peanut/i);
+    // 3. Adding gluten dish WITHOUT wheat exclusion succeeds, then adding clean dish with exclude_allergens=["wheat"]
+    //    rejects because existing cart item has gluten.
+    await s.addToCart(u, glutenDish.id, 1, "add");
+    await assert.rejects(() => s.addToCart(u, clean.id, 1, "add", ["wheat"]), /gluten/i);
+    await assert.rejects(() => s.preview(u, undefined, ["wheat"]), /gluten/i);
+    // Remove gluten dish, add cashew (=tree_nut) exclusion on clean dish -> accumulates peanut + tree_nut
+    await s.addToCart(u, glutenDish.id, 0, "set");
+    await s.addToCart(u, clean.id, 1, "set", ["cashew"]);
+
+    // 4. preview_order WITHOUT repeating exclusions inherits peanut + tree_nut and stores them on preview
+    const p = await s.preview(u);
+    assert.deepEqual(p.exclude_allergens.sort(), ["peanut", "tree_nut"]);
+    const [pvRow] = await q("select exclude_allergens from previews where id=$1", [p.confirmation_id]);
+    assert.deepEqual(pvRow.exclude_allergens.sort(), ["peanut", "tree_nut"]);
+
+    // 5. Simulate dish gaining excluded allergen between preview and place -> place MUST reject!
+    const [orig] = await q("select allergens from dishes where id=$1", [clean.id]);
+    await q("update dishes set allergens=array_append(allergens, 'peanut') where id=$1", [clean.id]);
+    try {
+      await assert.rejects(() => s.place(u, p.confirmation_id), /peanut/i);
+    } finally {
+      await q("update dishes set allergens=$1 where id=$2", [orig.allergens, clean.id]);
+    }
+
+    // 6. Place succeeds once dish is clean, and clears cart_exclusions
+    assert.equal((await s.place(u, p.confirmation_id)).status, "PLACED");
+    assert.equal((await q("select * from cart_exclusions where user_id=$1", [u.id])).length, 0);
+    // New order can now add peanut dish without restriction
+    await s.addToCart(u, peanutDish.id, 1, "set");
+    await s.addToCart(u, peanutDish.id, 0, "set");
+
+    // 7. Emptying cart via mode='set', qty=0 clears cart_exclusions
+    await s.addToCart(u, clean.id, 1, "set", ["peanut"]);
+    assert.equal((await q("select * from cart_exclusions where user_id=$1", [u.id])).length, 1);
+    await s.addToCart(u, clean.id, 0, "set");
+    assert.equal((await q("select * from cart_exclusions where user_id=$1", [u.id])).length, 0);
+  } finally {
+    close();
+  }
+});
+
+test("REST commerce routes, auth/CSRF, validation, high-value ack, lifecycle, and cross-user isolation", async () => {
+  const { base, close } = start();
+  const t0 = Date.parse("2026-12-25T13:00:00+05:30");
+  process.env.FIXED_NOW = new Date(t0).toISOString();
+  try {
+    // Unauthenticated returns 401 on all commerce routes
+    assert.equal((await fetch(`${base}/api/restaurants`)).status, 401);
+    assert.equal((await fetch(`${base}/api/restaurants/R001/menu`)).status, 401);
+    assert.equal((await fetch(`${base}/api/cart`)).status, 401);
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST" })).status, 401);
+    assert.equal((await fetch(`${base}/api/orders/preview`, { method: "POST" })).status, 401);
+    assert.equal((await fetch(`${base}/api/orders`, { method: "POST" })).status, 401);
+    assert.equal((await fetch(`${base}/api/orders/fake`)).status, 401);
+    assert.equal((await fetch(`${base}/api/orders/fake/cancel`, { method: "POST" })).status, 401);
+
+    const A = await signupUser(base, "comm-a@example.com", "veg");
+    const B = await signupUser(base, "comm-b@example.com", "nonveg");
+    const hdrA = { "content-type": "application/json", cookie: A.cookie, "x-csrf-token": A.csrf };
+    const hdrB = { "content-type": "application/json", cookie: B.cookie, "x-csrf-token": B.csrf };
+
+    // CSRF required on state changes
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: { "content-type": "application/json", cookie: A.cookie }, body: JSON.stringify({ dish_id: "D0001" }) })).status, 403);
+    assert.equal((await fetch(`${base}/api/orders/preview`, { method: "POST", headers: { cookie: A.cookie } })).status, 403);
+    assert.equal((await fetch(`${base}/api/orders`, { method: "POST", headers: { "content-type": "application/json", cookie: A.cookie }, body: JSON.stringify({ confirmation_id: "x" }) })).status, 403);
+    assert.equal((await fetch(`${base}/api/orders/fake/cancel`, { method: "POST", headers: { cookie: A.cookie } })).status, 403);
+
+    // Search filters + comma-separated & repeated exclude_allergens
+    const sRes = await fetch(`${base}/api/restaurants?veg_only=true&max_price=400&min_rating=3&max_eta_minutes=60&exclude_allergens=groundnut,milk&exclude_allergens=wheat`, { headers: { cookie: A.cookie } });
+    assert.equal(sRes.status, 200);
+    const sBody = (await sRes.json()) as any;
+    assert.ok(sBody.restaurants.length > 0);
+    for (const r of sBody.restaurants) {
+      for (const d of r.dishes) {
+        assert.equal(d.veg_type, "veg");
+        assert.ok(d.price <= 400);
+        assert.ok(!d.allergens.some((a: string) => ["peanut", "dairy", "gluten"].includes(a)));
+      }
+    }
+    // Zod validation errors
+    assert.equal((await fetch(`${base}/api/restaurants?veg_only=maybe`, { headers: { cookie: A.cookie } })).status, 400);
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: "D0001", quantity: 99 }) })).status, 400);
+
+    // get_menu with exclude_allergens hides extra dishes
+    const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+    const [rest] = await q(`select r.id from restaurants r where ${open} and exists (select 1 from dishes d where d.restaurant_id=r.id and d.veg_type='veg' and 'dairy'=any(d.allergens)) limit 1`);
+    const mBase = (await (await fetch(`${base}/api/restaurants/${rest.id}/menu`, { headers: { cookie: A.cookie } })).json()) as any;
+    const mMilk = (await (await fetch(`${base}/api/restaurants/${rest.id}/menu?exclude_allergens=milk`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.ok(mMilk.hidden_for_safety > mBase.hidden_for_safety);
+    assert.ok(!mMilk.dishes.some((d: any) => d.allergens.includes("dairy")));
+
+    // Closed restaurant rejected
+    const [closedDish] = await q("select d.id from dishes d join restaurants r on r.id=d.restaurant_id where r.city='Bengaluru' and not r.is_open and d.veg_type='veg' limit 1");
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: closedDish.id }) })).status, 400);
+
+    // High-value order flow (> ₹2000 requires acknowledged_total)
+    const [expDish] = await q(`select d.id, d.price from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' order by d.price desc limit 1`);
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: expDish.id, quantity: 9, mode: "set" }) })).status, 200);
+    const prevRes = await fetch(`${base}/api/orders/preview`, { method: "POST", headers: hdrA, body: JSON.stringify({}) });
+    assert.equal(prevRes.status, 200);
+    const prev = (await prevRes.json()) as any;
+    assert.equal(prev.needs_high_value_ack, true);
+
+    // Wrong confirmation_id fails; missing acknowledged_total fails; valid succeeds
+    assert.equal((await fetch(`${base}/api/orders`, { method: "POST", headers: hdrA, body: JSON.stringify({ confirmation_id: "fake" }) })).status, 400);
+    assert.equal((await fetch(`${base}/api/orders`, { method: "POST", headers: hdrA, body: JSON.stringify({ confirmation_id: prev.confirmation_id }) })).status, 400);
+
+    // Isolation: B cannot view A's cart or consume A's confirmation_id
+    const cartB = (await (await fetch(`${base}/api/cart`, { headers: { cookie: B.cookie } })).json()) as any;
+    assert.equal(cartB.items.length, 0);
+    assert.equal((await fetch(`${base}/api/orders`, { method: "POST", headers: hdrB, body: JSON.stringify({ confirmation_id: prev.confirmation_id, acknowledged_total: prev.total }) })).status, 400);
+
+    const placeRes = await fetch(`${base}/api/orders`, { method: "POST", headers: hdrA, body: JSON.stringify({ confirmation_id: prev.confirmation_id, acknowledged_total: prev.total }) });
+    assert.equal(placeRes.status, 201);
+    const order = (await placeRes.json()) as any;
+    assert.equal(order.status, "PLACED");
+    // Single-use replay fails
+    assert.equal((await fetch(`${base}/api/orders`, { method: "POST", headers: hdrA, body: JSON.stringify({ confirmation_id: prev.confirmation_id, acknowledged_total: prev.total }) })).status, 400);
+
+    // Isolation: B cannot track or cancel A's order
+    assert.equal((await fetch(`${base}/api/orders/${order.order_id}`, { headers: { cookie: B.cookie } })).status, 400);
+    assert.equal((await fetch(`${base}/api/orders/${order.order_id}/cancel`, { method: "POST", headers: hdrB })).status, 400);
+
+    // Track & cancel in PLACED
+    assert.equal(((await (await fetch(`${base}/api/orders/${order.order_id}`, { headers: { cookie: A.cookie } })).json()) as any).status, "PLACED");
+    const cRes = await fetch(`${base}/api/orders/${order.order_id}/cancel`, { method: "POST", headers: hdrA });
+    assert.equal(cRes.status, 200);
+    assert.equal(((await cRes.json()) as any).status, "CANCELLED");
+  } finally {
+    process.env.FIXED_NOW = new Date(t0).toISOString();
+    close();
+  }
+});
+
+test("MCP exposes exclude_allergens with guidance on search, get_menu, add_to_cart, and preview_order", async () => {
+  const { base, close } = start();
+  const { token } = (await (await fetch(`${base}/api/eval/token`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ diet: "nonveg", allergens: [], city: "Bengaluru" }),
+  })).json()) as any;
+  const client = new Client({ name: "t", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  try {
+    const tools = (await client.listTools()).tools;
+    for (const name of ["search_restaurants", "get_menu", "add_to_cart", "preview_order"]) {
+      const tool = tools.find((t) => t.name === name)!;
+      assert.ok(tool, name);
+      const prop = (tool.inputSchema as any).properties?.exclude_allergens;
+      assert.ok(prop, `${name}.exclude_allergens missing`);
+      assert.match(prop.description ?? "", /user mentions in this request/i);
+    }
+
+    const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+    const [rest] = await q(`select r.id from restaurants r where ${open} and exists (select 1 from dishes d where d.restaurant_id=r.id and 'peanut'=any(d.allergens)) limit 1`);
+    const m = ((await client.callTool({ name: "get_menu", arguments: { restaurant_id: rest.id, exclude_allergens: ["groundnut"] } })) as any).structuredContent;
+    assert.ok(!m.dishes.some((d: any) => d.allergens.includes("peanut")));
+    assert.ok(m.hidden_for_safety > 0);
+    assert.equal(((await client.callTool({ name: "get_menu", arguments: { restaurant_id: rest.id, exclude_allergens: ["mango"] } })) as any).isError, true);
+  } finally {
+    await client.close();
+    close();
+  }
+});

@@ -45,6 +45,13 @@ const MIGRATIONS: Array<{ version: number; sql: string[] }> = [
        on conflict (token_hash) do nothing`,
     ],
   },
+  {
+    version: 2,
+    sql: [
+      `alter table previews add column if not exists exclude_allergens text[] not null default '{}'`,
+      `create table if not exists cart_exclusions(user_id uuid primary key references users(id), allergens text[] not null default '{}')`,
+    ],
+  },
 ];
 
 export async function migrate() {

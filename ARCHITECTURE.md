@@ -1,6 +1,6 @@
 # Architecture
 
-Status: the service layer, MCP server, token endpoint, accounts (auth/profile/revocable tokens), migrations and database are built. REST commerce routes, Genie and evals are planned.
+Status: the service layer, MCP server, token endpoint, accounts (auth/profile/revocable tokens), REST commerce API, migrations and database are built. Genie and evals are planned.
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,8 @@ TypeScript, Express, official MCP SDK, zod, Neon Postgres (PGlite without `DATAB
 | mcp_tokens | Hashed revocable bearer tokens per user (eval and user-created) |
 | schema_migrations | Applied migration versions |
 | cart_items | Quantity per user and dish |
-| previews | Confirmation id, user, cart hash, total, expiry, used |
+| cart_exclusions | Request-level excluded allergens accumulated until the cart is emptied |
+| previews | Confirmation id, user, cart hash, total, expiry, used, stored `exclude_allergens` |
 | orders | User, restaurant, items, total, created time, cancelled |
 
 ## Key decisions

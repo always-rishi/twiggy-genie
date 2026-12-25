@@ -19,7 +19,7 @@
 - [x] Profile and address editing
 - [x] Create and revoke MCP tokens
 ## 3. Commerce API (M2)
-- [ ] REST routes reusing `service.ts`
+- [x] REST routes reusing `service.ts`
 ## 4. MCP check (M3)
 - [ ] Verify in MCP Inspector, then Claude Desktop or Cursor
 - [ ] Elicitation for approval where supported
