@@ -1,4 +1,5 @@
 import "./env.js";
+import { timingSafeEqual } from "node:crypto";
 import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -44,13 +45,157 @@ function mcp(u: any) {
 }
 
 export const app = express();
+const parseTrustProxy = (v?: string) =>
+  v === undefined || v === "" ? 1 : v === "true" ? true : v === "false" ? false : /^\d+$/.test(v) ? Number(v) : v;
+app.set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
 app.use(express.json());
-const profile = z.object({ diet: z.enum(["veg", "jain", "eggetarian", "nonveg"]), allergens: z.array(str).default([]), city: str, budget: n.int().positive().optional() });
-app.post("/api/eval/token", async (req, res) => {
+
+function makeRateLimiter(limit: number, windowMs: number, message: string, keyFn: (req: express.Request) => string = (req) => req.ip ?? "unknown"): express.RequestHandler {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  return (req, res, next) => {
+    const nowMs = Date.now();
+    if (hits.size > 1000) {
+      for (const [k, v] of hits) if (v.resetAt <= nowMs) hits.delete(k);
+    }
+    const key = keyFn(req);
+    let bucket = hits.get(key);
+    if (!bucket || bucket.resetAt <= nowMs) {
+      bucket = { count: 0, resetAt: nowMs + windowMs };
+      hits.set(key, bucket);
+    }
+    if (bucket.count >= limit) {
+      res.set("Retry-After", String(Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000))));
+      return void res.status(429).json({ error: message });
+    }
+    bucket.count++;
+    next();
+  };
+}
+const rateLimitToken = makeRateLimiter(Number(process.env.EVAL_TOKEN_RATE_LIMIT ?? 60), Number(process.env.EVAL_TOKEN_WINDOW_MS ?? 60_000), "Too many token requests. Try again later.");
+const rateLimitLogin = makeRateLimiter(
+  Number(process.env.LOGIN_RATE_LIMIT ?? 10),
+  Number(process.env.LOGIN_WINDOW_MS ?? 60_000),
+  "Too many login attempts. Try again later.",
+  (req) => `${typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : ""}|${req.ip ?? "unknown"}`
+);
+const rateLimitSignup = makeRateLimiter(Number(process.env.SIGNUP_RATE_LIMIT ?? 20), Number(process.env.SIGNUP_WINDOW_MS ?? 60_000), "Too many signup attempts. Try again later.");
+
+const COOKIE_NAME = "twiggy_session";
+const cookieSecure = () => process.env.COOKIE_SECURE !== "false";
+const parseCookie = (header: string | undefined, name: string) => {
+  if (!header) return "";
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx > 0 && part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return "";
+};
+const setSessionCookie = (res: express.Response, token: string) => {
+  const attrs = [`${COOKIE_NAME}=${encodeURIComponent(token)}`, "HttpOnly", "SameSite=Lax", "Path=/", `Max-Age=${Math.floor(s.SESSION_TTL_MS / 1000)}`];
+  if (cookieSecure()) attrs.push("Secure");
+  res.setHeader("Set-Cookie", attrs.join("; "));
+};
+const clearSessionCookie = (res: express.Response) => {
+  const attrs = [`${COOKIE_NAME}=`, "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=0"];
+  if (cookieSecure()) attrs.push("Secure");
+  res.setHeader("Set-Cookie", attrs.join("; "));
+};
+const requireJson: express.RequestHandler = (req, res, next) =>
+  req.is("application/json") ? next() : void res.status(415).json({ error: "Content-Type must be application/json" });
+const requireSession: express.RequestHandler = async (req, res, next) => {
+  const u = await s.authenticateSession(parseCookie(req.headers.cookie, COOKIE_NAME));
+  if (!u) return void res.status(401).json({ error: "Authentication required" });
+  (req as any).sessionUser = u;
+  next();
+};
+const requireCsrf: express.RequestHandler = (req, res, next) => {
+  const expected = String((req as any).sessionUser?.csrf_token ?? "");
+  const got = String(req.headers["x-csrf-token"] ?? "");
+  const a = Buffer.from(expected), b = Buffer.from(got);
+  if (!expected || a.length !== b.length || !timingSafeEqual(a, b))
+    return void res.status(403).json({ error: "Invalid CSRF token" });
+  next();
+};
+const sendErr = (res: express.Response, e: unknown) => {
+  if (e instanceof s.RuleError) return void res.status(e.status).json({ error: e.message });
+  console.error(e);
+  res.status(500).json({ error: "Internal error" });
+};
+
+const dietSchema = z.enum(["veg", "jain", "eggetarian", "nonveg"]);
+const passwordSchema = str.min(8).refine((p) => Buffer.byteLength(p, "utf8") <= 72, "Password must be at most 72 bytes");
+const latSchema = n.finite().min(-90).max(90), lngSchema = n.finite().min(-180).max(180);
+const profile = z.object({ diet: dietSchema, allergens: z.array(str).default([]), city: str, budget: n.int().positive().optional() });
+const signupSchema = z.object({
+  email: str.email().max(254), password: passwordSchema, diet: dietSchema,
+  allergens: z.array(str).default([]), city: str.min(1), budget: n.int().positive().optional(),
+  address: str.max(300).optional(), lat: latSchema.optional(), lng: lngSchema.optional(),
+}).refine((v) => (v.lat === undefined) === (v.lng === undefined), "Provide both lat and lng together");
+const loginSchema = z.object({
+  email: str.email().max(254),
+  password: str.min(1).refine((p) => Buffer.byteLength(p, "utf8") <= 72, "Password must be at most 72 bytes"),
+});
+const profilePatchSchema = z.object({
+  diet: dietSchema.optional(), allergens: z.array(str).optional(), city: str.min(1).optional(),
+  budget: n.int().positive().nullable().optional(), address: str.max(300).optional(),
+  lat: latSchema.optional(), lng: lngSchema.optional(),
+}).refine((v) => (v.lat === undefined) === (v.lng === undefined), "Provide both lat and lng together");
+const tokenCreateSchema = z.object({ label: str.trim().min(1).max(60).default("default") });
+
+app.post("/api/eval/token", rateLimitToken, async (req, res) => {
   const p = profile.safeParse(req.body);
   if (!p.success) return void res.status(400).json({ error: p.error.issues });
   try { res.json({ token: await s.createUser(p.data as any) }); }
-  catch (e) { res.status(e instanceof s.RuleError ? 400 : 500).json({ error: e instanceof s.RuleError ? e.message : "Internal error" }); }
+  catch (e) { sendErr(res, e); }
+});
+app.post("/api/auth/signup", requireJson, rateLimitSignup, async (req, res) => {
+  const p = signupSchema.safeParse(req.body);
+  if (!p.success) return void res.status(400).json({ error: p.error.issues });
+  try {
+    const out = await s.signup(p.data as any);
+    setSessionCookie(res, out.sessionToken);
+    res.status(201).json({ user: out.user, csrf_token: out.csrfToken });
+  } catch (e) { sendErr(res, e); }
+});
+app.post("/api/auth/login", requireJson, rateLimitLogin, async (req, res) => {
+  const p = loginSchema.safeParse(req.body);
+  if (!p.success) return void res.status(400).json({ error: p.error.issues });
+  try {
+    const out = await s.login(p.data.email, p.data.password);
+    setSessionCookie(res, out.sessionToken);
+    res.json({ user: out.user, csrf_token: out.csrfToken });
+  } catch (e) { sendErr(res, e); }
+});
+app.post("/api/auth/logout", requireSession, requireCsrf, async (req, res) => {
+  const u = (req as any).sessionUser;
+  await s.logout(u.session_id, u.id);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+app.get("/api/auth/me", requireSession, (req, res) => {
+  const u = (req as any).sessionUser;
+  res.json({ user: s.publicUser(u), csrf_token: u.csrf_token });
+});
+app.get("/api/profile", requireSession, (req, res) => {
+  res.json(s.publicUser((req as any).sessionUser));
+});
+app.patch("/api/profile", requireSession, requireCsrf, async (req, res) => {
+  const p = profilePatchSchema.safeParse(req.body);
+  if (!p.success) return void res.status(400).json({ error: p.error.issues });
+  try { res.json(await s.updateProfile((req as any).sessionUser, p.data)); }
+  catch (e) { sendErr(res, e); }
+});
+app.get("/api/tokens", requireSession, async (req, res) => {
+  res.json({ tokens: await s.listTokens((req as any).sessionUser.id) });
+});
+app.post("/api/tokens", requireSession, requireCsrf, async (req, res) => {
+  const p = tokenCreateSchema.safeParse(req.body ?? {});
+  if (!p.success) return void res.status(400).json({ error: p.error.issues });
+  res.status(201).json(await s.createToken((req as any).sessionUser.id, p.data.label));
+});
+app.delete("/api/tokens/:id", requireSession, requireCsrf, async (req, res) => {
+  try { res.json(await s.revokeToken((req as any).sessionUser.id, req.params.id)); }
+  catch (e) { sendErr(res, e); }
 });
 app.all("/mcp", async (req, res) => {
   const u = await s.authenticate(req.headers.authorization?.replace(/^Bearer /i, "") ?? "");

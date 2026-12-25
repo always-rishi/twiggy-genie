@@ -10,14 +10,14 @@
 - [x] One end-to-end safety test (passing)
 
 ## 1. Hardening
-- [ ] Transaction around order placement
-- [ ] Safe concurrent cart changes
-- [ ] Rate limit on token endpoint
-- [ ] Tests: filters, ETA, lifecycle, overnight hours, user isolation, expiry, all diets
+- [x] Transaction around order placement
+- [x] Safe concurrent cart changes
+- [x] Rate limit on token endpoint
+- [x] Tests: filters, ETA, lifecycle, overnight hours, user isolation, expiry, all diets
 ## 2. Accounts (M1)
-- [ ] Sign-up, login, secure session, hashed passwords
-- [ ] Profile and address editing
-- [ ] Create and revoke MCP tokens
+- [x] Sign-up, login, secure session, hashed passwords
+- [x] Profile and address editing
+- [x] Create and revoke MCP tokens
 ## 3. Commerce API (M2)
 - [ ] REST routes reusing `service.ts`
 ## 4. MCP check (M3)

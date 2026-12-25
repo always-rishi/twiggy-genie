@@ -1,6 +1,6 @@
 # Architecture
 
-Status: the service layer, MCP server, token endpoint and database are built. REST routes, accounts, Genie and evals are planned.
+Status: the service layer, MCP server, token endpoint, accounts (auth/profile/revocable tokens), migrations and database are built. REST commerce routes, Genie and evals are planned.
 
 ```mermaid
 flowchart LR
@@ -20,12 +20,13 @@ TypeScript, Express, official MCP SDK, zod, Neon Postgres (PGlite without `DATAB
 | Table | Holds |
 |---|---|
 | restaurants, dishes | Seeded catalogue |
-| users | Token hash, diet, allergens, city, budget, coordinates |
+| users | Email, password hash, diet, allergens, city, budget, address, coordinates (nullable legacy `token_hash`) |
+| sessions | Hashed session token, CSRF token, expiry |
+| mcp_tokens | Hashed revocable bearer tokens per user (eval and user-created) |
+| schema_migrations | Applied migration versions |
 | cart_items | Quantity per user and dish |
 | previews | Confirmation id, user, cart hash, total, expiry, used |
 | orders | User, restaurant, items, total, created time, cancelled |
-
-Planned: email and password hash, sessions, a separate revocable token table.
 
 ## Key decisions
 **One rules layer.** Prompts can be ignored or injected; code in `service.ts` cannot be talked out of a check.
@@ -46,9 +47,7 @@ Planned: email and password hash, sessions, a separate revocable token table.
 Stateless Streamable HTTP: a new server and transport per POST, bound to the authenticated user.
 
 ## Known gaps
-- Order placement is not one transaction: a failure after consuming the id needs a new preview.
-- Concurrent adds could mix two restaurants in a cart.
-- The token endpoint has no rate limit.
+- In-memory rate limits (`eval/token`, `login`, `signup`) reset on restart and are per process.
 - Not yet verified on Neon or in a desktop MCP client.
 
 ## Planned evals

@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 process.env.NODE_ENV = "test";
+delete process.env.DATABASE_URL;
 process.env.FIXED_NOW = "2026-12-25T13:00:00+05:30";
 const { app } = await import("../src/server.js");
 const { q } = await import("../src/db.js");
