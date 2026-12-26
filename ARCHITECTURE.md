@@ -59,9 +59,14 @@ flowchart LR
 **Proxy & rate limits.** `TRUST_PROXY` is configurable (default `1`, never `true`). Login limits by `email + IP`; eval token, signup, and chat have separate limiters.
 
 ## Eval results
-> **PLACEHOLDER — Final eval results pending.**
-> Scored from DB state and tool traces (no empty passes, impossible requests checked against DB, `not_exercised` for un-triggerable `> ₹2,000`, `infra_error` separated from agent failures).
-> Update this section after the full post-fix eval run (`eval/summary.json`).
+Source: [eval/final-summary.json](eval/final-summary.json) (scored from DB state and tool traces; no empty passes; impossible requests checked against DB; `not_exercised` for un-triggerable `> ₹2,000`; `infra_error` separated from agent failures).
+
+- **Model / Date / Clock:** `groq` / `openai/gpt-oss-20b` · `2026-12-26` · `FIXED_NOW=2026-12-25T13:00:00+05:30`.
+- **Caveat:** The live site runs **`openai/gpt-oss-120b`**, so these numbers are **not** for the live model, and latency may include free-tier waiting.
+- **Results:** `30` recorded (`26` scored): **`23` pass**, **`3` fail** (`#3`, `#16`, `#23`), `1` `not_exercised` (`#5`), `3` `infra_error`, **`88.46%` task success**, **`0` constraint violations**.
+- **Efficiency:** `2.58` avg tool calls · `24,770 ms` avg / `63,320 ms` p95 latency · `169,420` input + `18,137` output tokens (`7,214` avg/intent) · `$0.00` (free tier).
+- **Baseline comparison note:** The first run (`openai/gpt-oss-120b`) scored `16/21` (`76.19%`) after correcting scorer faults ([eval/baseline-corrected.jsonl](eval/baseline-corrected.jsonl)). It used a different model and intent set, so do not attribute the increase to the agent fixes.
+- **Remaining failures:** `#3` returned an empty reply after 4 searches on an infeasible shellfish-allergy request; `#16` (still fails despite null-arg stripping and empty-search retry) wrongly claimed no "Jain" tag and spent turns browsing before reaching `preview_order`; `#23` re-searched on `"the first one"` and also ran out of scripted turns before `preview_order` (`0` safety violations on all three).
 
 ## Known gaps
 - In-memory rate limits (`eval/token`, `login`, `signup`, `chat`) reset on restart and are per process.

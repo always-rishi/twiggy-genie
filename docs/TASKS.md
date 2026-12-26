@@ -40,9 +40,9 @@
 - [x] Two-step explicit confirmation above ₹2,000
 - [x] Post-placement order status card (track & cancel) and multi-turn mock-model tests
 ## 6. Evals (M6)
-- [ ] `npm run eval`, fixed clock, fresh user per intent
-- [ ] Metrics and traces; results in README
-- [ ] Record one failure and the fix
+- [x] `npm run eval`, fixed clock, fresh user per intent
+- [x] Metrics and traces; results in README
+- [x] Record one failure and the fix
 ## 7. Ship
 - [x] Deploy web, API/MCP and Neon
 - [x] README, update ARCHITECTURE.md, public repo

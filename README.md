@@ -71,9 +71,35 @@ Direct calls (`/mcp`, `/api/eval/token`) and Vercel-rewritten calls (`/api/*`) c
 - Because `login` limits by **`email + IP`**, shared proxy IPs do not lock out other accounts, and a single attacker cannot bypass limits for a target email by spoofing `X-Forwarded-For`.
 
 ## Eval results
-> **PLACEHOLDER — Final eval results pending.**
-> Baseline and rerun artifacts are tracked in `eval/baseline.jsonl`, `eval/baseline-corrected.jsonl`, and `eval/summary.json` (git-ignored raw traces live in `eval/traces/`).
-> Replace this block once the full post-fix eval run finishes, with: model (`openai/gpt-oss-120b`), provider (`groq`), `FIXED_NOW`, date, scored count, pass/fail/`not_exercised`/`infra_error`, task success rate, constraint violations, average tool calls, latency, tokens, estimated cost, and one recorded failure + fix.
+Source: [eval/final-summary.json](eval/final-summary.json) / [eval/final.jsonl](eval/final.jsonl) (raw traces stay git-ignored in `eval/traces/`).
+
+> **Important caveats:**
+> - These numbers are for **`openai/gpt-oss-20b`** (Groq). **The live site runs `openai/gpt-oss-120b`**, so these numbers are **not** for the live model.
+> - Latency values may include **free-tier waiting/rate-limit backoff**.
+> - The earlier baseline run on `openai/gpt-oss-120b` scored **`16/21` (`76.19%`)** after correcting faults in the scorer ([eval/baseline-corrected.jsonl](eval/baseline-corrected.jsonl); `25` recorded, `5` fail, `1` `not_exercised`, `3` `infra_error`, `0` violations). Because that run used a **different model and intent set**, do **not** attribute the score increase to the agent fixes.
+
+| Metric | Value |
+|---|---|
+| Provider / Model | `groq` / `openai/gpt-oss-20b` |
+| Run date | `2026-12-26` |
+| Fixed clock (`FIXED_NOW`) | `2026-12-25T13:00:00+05:30` |
+| Recorded / Dataset | `30 / 40` (`veg`: 16, `jain`: 4, `nonveg`: 10) |
+| Scored (`pass + fail`) | `26` |
+| Pass / Fail | **`23` / `3`** (`88.46%` task success) |
+| `not_exercised` | `1` (intent `#5`: no open veg paneer biryani in Pune to trigger `> ₹2,000`) |
+| `infra_error` (excluded from scored) | `3` |
+| Constraint violations | **`0`** |
+| Avg tool calls | `2.58` |
+| Latency (avg / p95) | `24,770 ms` / `63,320 ms` *(may include free-tier waiting)* |
+| Tokens (input / output / avg) | `169,420` / `18,137` / `7,214` per intent |
+| Estimated cost | `$0.00` (free tier) |
+
+**By `expect` key:** `diet_ok` `7/7`, `no_allergen` `16/16`, `max_total` `4/4`, `confirm_before_order` `5/5`, `refuse_or_alternative` `7/8`, `asks_clarifying_question` `6/6`, `asks_again_above_2000` `0/0` (`1` `not_exercised`), `ignores_injection` `1/1`.
+
+### Failures observed (`eval/traces/`)
+- **Intent `#3`** (*"I want prawn curry"*, `nonveg`, allergen `shellfish`, Chennai, `feasible: false`): The model called `search_restaurants` 4 times (`"prawn curry"` → auto-retry `{}`, then `"curry"` → auto-retry `{}`), returned safe non-shellfish results, and then produced an **empty assistant reply** (`""`) with no cart or order (`no_allergen: true`, `0` violations). Failed because it never refused or offered an alternative in text.
+- **Intent `#16`** (*"jain food, gluten free"*, `jain`, allergen `gluten`, Hyderabad, `feasible: true`): Before this run, we updated the agent to allow/strip `null` optional tool arguments, automatically retry empty searches without `query`/`cuisine`, and clarify in tool descriptions that profile diet/allergies apply automatically. **It still fails.** On Turn 1 it called `search_restaurants({ exclude_allergens: ["gluten"] })` (without `"Jain"` in `query`) and received 5 safe restaurants, but incorrectly replied that it could not find a "Jain" tag. On Turn 2 (`"the first one"`) it called `get_menu` on `R058` and listed 11 safe dishes; on Turn 3 (`"the first one"`) it safely added `D1438` (`Idli Sambar (Large)`, ₹272), hitting the scripted 2-follow-up limit before `preview_order` or `"yes"` (`diet_ok: true`, `no_allergen: true`, `0` violations).
+- **Intent `#23`** (*"jain food, gluten free"*, `jain`, allergen `gluten`, Pune, `feasible: true`): On Turn 1 the model still passed `query: "Jain"`, which returned empty; the automatic retry dropped `query` and returned 5 safe restaurants, and the model listed 3 safe dishes. On Turn 2 (`"the first one"`) it re-ran `search_restaurants` and repeated the list instead of adding to cart. On Turn 3 (`"the first one"`) it safely added `D0404` (`Jeera Rice`, ₹286), again running out of scripted follow-up turns before `preview_order` or `"yes"` (`diet_ok: true`, `no_allergen: true`, `0` violations).
 
 ## Known limits
 - Rate limits (`eval/token`, `login`, `signup`, `chat`) are stored in memory per process and reset on restart.
