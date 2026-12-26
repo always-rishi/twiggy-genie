@@ -3,10 +3,10 @@
 Food ordering over MCP (Streamable HTTP) and Genie, Twiggy's own streaming web chat agent — with all safety rules enforced in code.
 
 ## Live URLs
-- **Genie Web App (Vercel):** `TBD — replace after deploying web/`
-- **Commerce API & MCP Server (Render):** `TBD — replace after deploying root`
-- **MCP Endpoint:** `TBD — https://<your-render-service>.onrender.com/mcp`
-- **Health Check:** `GET /health` → `{"ok":true}`
+- **Genie Web App (Vercel):** https://twiggy-genie-henna-mu.vercel.app/
+- **Commerce API & MCP Server (Render):** https://twiggy-genie-a2ty.onrender.com
+- **MCP Endpoint:** https://twiggy-genie-a2ty.onrender.com/mcp
+- **Health Check:** `GET https://twiggy-genie-a2ty.onrender.com/health` → `{"ok":true}`
 
 ## Requirements
 - **Node.js `24.x`** (pinned in `engines` in both `package.json` and `web/package.json`; set `NODE_VERSION=24` on Render).
@@ -43,7 +43,7 @@ Key environment variables (copy from [.env.example](.env.example); never commit 
 
 ## Test token (eval contract)
 ```bash
-curl -X POST https://<your-render-service>.onrender.com/api/eval/token \
+curl -X POST https://twiggy-genie-a2ty.onrender.com/api/eval/token \
   -H 'content-type: application/json' \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```

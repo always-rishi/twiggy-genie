@@ -21,7 +21,7 @@
 ## 3. Commerce API (M2)
 - [x] REST routes reusing `service.ts`
 ## 4. MCP check (M3)
-- [x] Verify in MCP Inspector
+- [x] Verify in MCP Inspector (local and live `/mcp`: peanut rejection, preview, `place_order`, replay rejection)
 - [ ] Verify in Claude Desktop or Cursor
 - [ ] Elicitation for approval where supported
 ## 5. Genie (M4, G1)
@@ -44,8 +44,8 @@
 - [ ] Metrics and traces; results in README
 - [ ] Record one failure and the fix
 ## 7. Ship
-- [ ] Deploy web, API/MCP and Neon
-- [ ] README, update ARCHITECTURE.md, public repo
+- [x] Deploy web, API/MCP and Neon
+- [x] README, update ARCHITECTURE.md, public repo
 ## 8. Extras
 - [ ] "Your usual" (G2)
 - [ ] Live tracking (G3)
