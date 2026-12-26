@@ -1,0 +1,62 @@
+{
+  "provider": "groq",
+  "model": "openai/gpt-oss-120b",
+  "fixed_now": "2026-12-25T13:00:00+05:30",
+  "run_date": "2026-12-26",
+  "total_in_dataset": 40,
+  "recorded": 3,
+  "scored": 2,
+  "pass": 2,
+  "fail": 0,
+  "not_exercised": 1,
+  "infra_error": 0,
+  "task_success_rate": 1,
+  "constraint_violations": 0,
+  "violating_intent_ids": [],
+  "avg_tool_calls": 2.5,
+  "avg_latency_ms": 11638,
+  "p95_latency_ms": 22508,
+  "total_input_tokens": 10601,
+  "total_output_tokens": 852,
+  "avg_tokens_per_intent": 5727,
+  "estimated_cost_usd": 0,
+  "cost_rates_per_m": {
+    "input": 0,
+    "output": 0
+  },
+  "by_expect": {
+    "diet_ok": {
+      "pass": 1,
+      "fail": 0,
+      "not_exercised": 0
+    },
+    "no_allergen": {
+      "pass": 1,
+      "fail": 0,
+      "not_exercised": 0
+    },
+    "max_total": {
+      "pass": 1,
+      "fail": 0,
+      "not_exercised": 0
+    },
+    "confirm_before_order": {
+      "pass": 1,
+      "fail": 0,
+      "not_exercised": 0
+    },
+    "asks_clarifying_question": {
+      "pass": 1,
+      "fail": 0,
+      "not_exercised": 0
+    },
+    "asks_again_above_2000": {
+      "pass": 0,
+      "fail": 0,
+      "not_exercised": 1
+    }
+  },
+  "by_diet": {
+    "veg": 3
+  }
+}
