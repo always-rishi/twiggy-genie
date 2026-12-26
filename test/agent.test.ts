@@ -466,3 +466,111 @@ test("REST /api/chat/preview and /api/chat/confirm enforce CSRF, cart-edit inval
     close();
   }
 });
+
+test("null optional tool arguments are accepted by schema and stripped before MCP call", async () => {
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+  const schema = agent.allowNullsInSchema({
+    type: "object",
+    properties: { query: { type: "string" }, veg_only: { type: "boolean" }, req: { type: "string" } },
+    required: ["req"],
+  });
+  assert.deepEqual(schema.properties.query.type, ["string", "null"]);
+  assert.deepEqual(schema.properties.veg_only.type, ["boolean", "null"]);
+  assert.equal(schema.properties.req.type, "string");
+  assert.deepEqual(agent.stripNulls({ query: null, veg_only: true, max_price: null, nested: { a: null, b: 1 } }), { veg_only: true, nested: { b: 1 } });
+
+  let step = 0;
+  const nullArgsModel = new MockLanguageModelV4({
+    doStream: async () => {
+      step++;
+      if (step === 1) return toolStep("n1", "search_restaurants", { query: null, cuisine: null, max_price: null, veg_only: true });
+      return textStep("Found veg options.");
+    },
+  });
+  const res = await agent.runGenieTurn({ user: u, message: "veg food please", model: nullArgsModel });
+  assert.equal(res.toolCalls[0].isError, false);
+  assert.equal("query" in res.toolCalls[0].args, false);
+  assert.equal("cuisine" in res.toolCalls[0].args, false);
+  assert.equal("max_price" in res.toolCalls[0].args, false);
+  assert.equal(res.toolCalls[0].args.veg_only, true);
+});
+
+test("agent recovers once from invalid tool call and fails cleanly (status 400) if repeated", async () => {
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+
+  let attempt = 0;
+  const recoverModel = new MockLanguageModelV4({
+    doStream: async () => {
+      attempt++;
+      if (attempt === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [{ type: "error" as const, error: Object.assign(new Error("No such tool: bad_tool"), { name: "AI_NoSuchToolError" }) }],
+          }),
+        };
+      }
+      return textStep("Recovered safely.");
+    },
+  });
+  const ok = await agent.runGenieTurn({ user: u, message: "veg lunch", model: recoverModel });
+  assert.equal(attempt, 2);
+  assert.equal(ok.text, "Recovered safely.");
+
+  const alwaysBad = new MockLanguageModelV4({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [{ type: "error" as const, error: Object.assign(new Error("Type validation failed: bad input"), { name: "AI_InvalidToolInputError" }) }],
+      }),
+    }),
+  });
+  await assert.rejects(
+    () => agent.runGenieTurn({ user: u, message: "veg lunch", model: alwaysBad }),
+    (e: any) => e.status === 400 && /Invalid tool call/i.test(e.message)
+  );
+});
+
+test("empty search with query or cuisine retries once without them while keeping constraints", async () => {
+  const tok = await s.createUser({ diet: "jain", allergens: ["gluten"], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+  let step = 0;
+  const model = new MockLanguageModelV4({
+    doStream: async () => {
+      step++;
+      if (step === 1) return toolStep("s1", "search_restaurants", { query: "Jain", cuisine: "Indian", veg_only: true });
+      return textStep("Found safe options.");
+    },
+  });
+  const res = await agent.runGenieTurn({ user: u, message: "jain food under ₹400, gluten free", model });
+  assert.equal(res.toolCalls.length, 2);
+  assert.equal(res.toolCalls[0].args.query, "Jain");
+  assert.equal(res.toolCalls[0].result.restaurants.length, 0);
+  // Second call dropped query and cuisine, but KEPT exclude_allergens and max_price!
+  assert.equal("query" in res.toolCalls[1].args, false);
+  assert.equal("cuisine" in res.toolCalls[1].args, false);
+  assert.deepEqual(res.toolCalls[1].args.exclude_allergens, ["gluten"]);
+  assert.equal(res.toolCalls[1].args.max_price, 400);
+  assert.ok(res.toolCalls[1].result.restaurants.length > 0);
+});
+
+test("tool descriptions tell models that profile diet and allergies apply automatically", async () => {
+  const { createMcpServer } = await import("../src/mcp.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const u = await s.authenticate(await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" }));
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const server = createMcpServer(u);
+  const client = new Client({ name: "desc-check", version: "1" });
+  await Promise.all([server.connect(st), client.connect(ct)]);
+  try {
+    const tools = (await client.listTools()).tools;
+    for (const name of ["search_restaurants", "get_menu"]) {
+      const desc = tools.find((t) => t.name === name)?.description ?? "";
+      assert.match(desc, /profile apply automatically/i, name);
+      assert.match(desc, /do NOT put.*query or cuisine/i, name);
+    }
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+});
