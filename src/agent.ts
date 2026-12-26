@@ -336,6 +336,7 @@ function buildSystemPrompt(u: any, constraints: ConversationConstraints, current
     "- Pass any allergy, intolerance, or ingredient avoidance mentioned by the user as exclude_allergens. Profile diet and allergies apply automatically — do NOT put them in query or cuisine.",
     "- If search_restaurants returns empty after using query or cuisine, retry once without query or cuisine before saying nothing matches.",
     "- Never relax a constraint (diet, allergen, spending limit, ETA) silently. If nothing matches, state why clearly and offer an alternative.",
+    "- If preview_order rejects a total above the user's default budget, do NOT pass a higher max_total on your own. Ask the user whether they want to spend that amount, and only after they explicitly agree pass max_total.",
     "- Ask at most one short clarifying question when a missing detail would change the order (for example, no dish/cuisine/meal/taste/budget yet, or 'make it two' with an empty cart). Otherwise act and state your assumptions.",
     "- You cannot place orders directly. To complete an order, call preview_order and ask the user to confirm (via Confirm button or replying 'yes'). Never claim an order was placed unless a place_order result confirmed it.",
     underspecified ? "IMPORTANT: This request has no dish, cuisine, meal, taste, or budget yet. Do NOT list dishes. Reply with exactly one short clarifying question asking what kind of food, taste, or budget they want." : "",

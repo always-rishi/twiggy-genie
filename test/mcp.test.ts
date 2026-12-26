@@ -38,5 +38,24 @@ test("safety and confirmation over real MCP", async () => {
   assert.equal((await call("place_order", args)).structuredContent.status, "PLACED");
   assert.ok((await call("place_order", args)).isError, "single use");
   await client.close();
+
+  // Default profile budget blocks preview_order without max_total; explicit max_total overrides it.
+  const { token: bToken } = (await (await fetch(`${base}/api/eval/token`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ diet: "veg", allergens: [], city: "Bengaluru", budget: 500 }) })).json()) as any;
+  const bClient = new Client({ name: "budget", version: "1" });
+  await bClient.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${bToken}` } } }));
+  const bCall = (name: string, args: object = {}) => bClient.callTool({ name, arguments: args as any }) as Promise<any>;
+  const qty = Math.ceil(600 / (await q("select price from dishes where id=$1", [safe]))[0].price);
+  const added = (await bCall("add_to_cart", { dish_id: safe, quantity: qty, mode: "set" })).structuredContent;
+  assert.ok(added.total > 500);
+
+  const blocked = await bCall("preview_order");
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /default budget of ₹500.*ask the user.*max_total=/i);
+
+  const allowed = await bCall("preview_order", { max_total: added.total });
+  assert.equal(Boolean(allowed.isError), false);
+  assert.equal(allowed.structuredContent.total, added.total);
+  await bClient.close();
   http.close();
 });

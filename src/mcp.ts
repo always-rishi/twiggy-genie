@@ -32,7 +32,7 @@ export function createMcpServer(u: any) {
     { dish_id: str, quantity: n.int().min(0).max(50).default(1), mode: z.enum(["add", "set"]).default("add"), exclude_allergens: excludeAllergens }, cartOut,
     (a) => s.addToCart(u, a.dish_id, a.quantity, a.mode, a.exclude_allergens));
   tool("view_cart", "Show the cart.", {}, cartOut, () => s.cart(u));
-  tool("preview_order", "Show the order to the user and get a confirmation id. Pass max_total if the user gave a spending limit, and exclude_allergens for any allergy or avoidance mentioned in this request. Wait for the user's yes before place_order.",
+  tool("preview_order", "Show the order to the user and get a confirmation id. Without max_total, totals above the user's default budget are rejected. Pass max_total if the user gave a spending limit, or only after the user explicitly agrees to exceed their default budget. Pass exclude_allergens for any allergy or avoidance mentioned in this request. Wait for the user's yes before place_order.",
     { max_total: n.optional(), exclude_allergens: excludeAllergens }, { ...cartOut, confirmation_id: str, eta_minutes: n, needs_high_value_ack: z.boolean(), expires_in_seconds: n, exclude_allergens: z.array(str) },
     (a) => s.preview(u, a.max_total, a.exclude_allergens));
   tool("place_order", "Place the previewed order, only after the user said yes. Orders above ₹2000 need a second yes and acknowledged_total.",

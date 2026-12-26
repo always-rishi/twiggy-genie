@@ -316,7 +316,12 @@ export async function preview(u: any, maxTotal?: number, excludeAllergens?: stri
     const prevExcl = await getCartExclusions(fresh.id, run);
     const effectiveExcl = [...new Set([...prevExcl, ...extra])];
     const c = await checked(withExclusions(fresh, effectiveExcl), run);
-    if (maxTotal != null && c.total > maxTotal) fail(`Total ₹${c.total} exceeds the limit of ₹${maxTotal}`);
+    const limit = maxTotal ?? fresh.budget;
+    if (limit != null && c.total > limit) {
+      fail(maxTotal != null
+        ? `Total ₹${c.total} exceeds the limit of ₹${maxTotal}`
+        : `Total ₹${c.total} exceeds your default budget of ₹${fresh.budget}. Ask the user first, and only if they agree, call preview_order again with max_total=${c.total}.`);
+    }
     if (effectiveExcl.length) await setCartExclusions(fresh.id, effectiveExcl, run);
     const id = randomUUID();
     await run("insert into previews(id,user_id,cart_hash,total,expires_at,exclude_allergens) values($1,$2,$3,$4,$5,$6)",

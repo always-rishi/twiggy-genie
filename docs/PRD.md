@@ -56,7 +56,7 @@ Voice in and out, Hinglish, group orders by shared link, time or weather suggest
 ## Product decisions (our assumptions, not from the brief)
 - Default address: centre of the city's restaurants.
 - Travel: straight-line distance at 20 km/h.
-- A stated spending limit is a hard cap; the profile budget only warns.
+- A stated spending limit (`max_total`) is a hard cap and overrides the default profile budget. Without `max_total`, `preview_order` rejects totals above the profile budget until the user explicitly agrees to exceed it.
 - One restaurant per cart. Cancel only while PLACED or ACCEPTED.
 - When nothing matches, say so and offer an alternative. Never relax a constraint silently.
 

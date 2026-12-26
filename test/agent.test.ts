@@ -570,7 +570,55 @@ test("tool descriptions tell models that profile diet and allergies apply automa
       assert.match(desc, /profile apply automatically/i, name);
       assert.match(desc, /do NOT put.*query or cuisine/i, name);
     }
+    const previewDesc = tools.find((t) => t.name === "preview_order")?.description ?? "";
+    assert.match(previewDesc, /default budget/i);
+    assert.match(previewDesc, /explicitly agrees/i);
   } finally {
     await Promise.allSettled([client.close(), server.close()]);
   }
+});
+
+test("Genie hits default budget guard on preview_order and only overrides after user agrees", async () => {
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru", budget: 500 });
+  const u = await s.authenticate(tok);
+  const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+  const [dish] = await q(`select d.id, d.price from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' order by d.price desc limit 1`);
+  const qty = Math.ceil(600 / dish.price);
+  const total = dish.price * qty;
+  assert.ok(total > 500);
+  await s.addToCart(u, dish.id, qty, "set");
+
+  // Turn 1: model calls preview_order without max_total -> rejected, no pending preview, no order
+  let seenSystem = "";
+  let step = 0;
+  const askModel = new MockLanguageModelV4({
+    doStream: async (opts: any) => {
+      const sys = opts.prompt.find((m: any) => m.role === "system");
+      seenSystem = typeof sys?.content === "string" ? sys.content : JSON.stringify(sys?.content ?? "");
+      step++;
+      if (step === 1) return toolStep("b1", "preview_order", {});
+      return textStep(`The total is ₹${total}, above your ₹500 default budget. Would you like to proceed?`);
+    },
+  });
+  const t1 = await agent.runGenieTurn({ user: u, message: "preview my order", model: askModel });
+  assert.match(seenSystem, /default budget.*do NOT pass a higher max_total/i);
+  assert.equal(t1.toolCalls[0].isError, true);
+  assert.match(String(t1.toolCalls[0].result), /default budget of ₹500/i);
+  assert.equal(t1.preview, null);
+  assert.equal((await agent.getConversation(u.id, t1.conversationId)).conversation.pending_preview, null);
+
+  // Turn 2: user explicitly agrees to spend up to total -> max_total injected and preview succeeds
+  let t2Step = 0;
+  const okModel = new MockLanguageModelV4({
+    doStream: async () => {
+      t2Step++;
+      if (t2Step === 1) return toolStep("b2", "preview_order", {});
+      return textStep("Preview ready. Reply yes to confirm.");
+    },
+  });
+  const t2 = await agent.runGenieTurn({ user: u, conversationId: t1.conversationId, message: `yes, up to ₹${total} is fine`, model: okModel });
+  assert.equal(t2.toolCalls[0].isError, false);
+  assert.equal(t2.toolCalls[0].args.max_total, total);
+  assert.equal(t2.preview?.total, total);
+  assert.equal(t2.order, null);
 });

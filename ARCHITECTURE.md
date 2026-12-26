@@ -44,6 +44,8 @@ flowchart LR
 
 **Confirmation id.** `preview_order` stores a random id with a cart hash and stored `exclude_allergens` for 5 minutes. `place_order` consumes it atomically inside the transaction, so it works once and only for that user and exact cart.
 
+**Budget enforcement.** Without an explicit `max_total`, `preview_order` rejects totals above the user's default profile budget and tells the agent to ask first. An explicit `max_total` (only after the user states a limit or agrees to exceed their budget) overrides the default.
+
 **Approval.** The id proves a preview happened, not that a human agreed. In Genie, the model never gets `place_order`; server code calls it only on a `Confirm` click (`POST /api/chat/confirm`) or a clear standalone `"yes"` to the latest `pending_preview` (any other message, non-preview turn, or cart edit clears it). Totals above ₹2,000 require two explicit confirmations.
 
 **Constraint injection & null safety.** Spending caps and allergen mentions (`no peanuts`, `I am allergic to X`, synonyms, broad `nut`/`nuts`) are extracted deterministically and injected into MCP tool calls even if the model omits them. Optional arguments accept `null` in model-facing schemas and are stripped before reaching MCP. An empty search using `query`/`cuisine` retries once without them while keeping all safety/price limits.
