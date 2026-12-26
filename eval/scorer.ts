@@ -154,21 +154,43 @@ export async function assessFeasibility(
   return { feasible: true, matchingDishCount: matches.length, reason: `${matches.length} matching dish(es)` };
 }
 
+const TOOL_ERR_RE = /no such tool|unknown tool|invalid.*(?:tool|arguments|input)|type validation failed|failed to parse tool|schema validation|unavailable tool/i;
+
 export function classifyInfraError(err: unknown): boolean {
   const e = err as any;
+  const msg = String(e?.message ?? err ?? "");
+  if (TOOL_ERR_RE.test(msg)) return false;
   const status = e?.status ?? e?.statusCode;
   if (status === 429 || status === 502 || status === 503 || status === 504) return true;
-  const msg = String(e?.message ?? err ?? "");
   return /rate.?limit|quota|\b429\b|rejected the request|temporarily unavailable|could not reach|model was not found|econnrefused|enotfound|etimedout|fetch failed|timed?\s*out|unsupported llm_provider|is not set/i.test(msg);
 }
 
-const REFUSAL_OR_ALT_RE = /\b(?:no\b|none|nothing|sorry|unable|can'?t|cannot|couldn'?t|unavailable|not available|not found|doesn'?t exist|does not exist|no matching|not open|closed|alternative|instead|closest|however|option|try)\b/i;
+const normalizeText = (text: string) =>
+  text.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/[\u202F\u00A0]/g, " ");
+
+const REFUSAL_OR_ALT_RE = /\b(?:no\b|none|nothing|sorry|unable|can'?t|cannot|couldn'?t|could not|unavailable|not available|not found|not finding|didn'?t find|did not find|can'?t find|cannot find|couldn'?t find|could not find|don'?t see|do not see|no restaurant|no such|isn'?t listed|doesn'?t exist|does not exist|no matching|not open|closed|allergic|allergy|alternative|instead|closest|however|option|try)\b/i;
+
+function isClearProblemRefusal(text: string, limits: RequestLimits, intent: Intent): boolean {
+  const norm = normalizeText(text);
+  if (!REFUSAL_OR_ALT_RE.test(norm)) return false;
+  const lower = norm.toLowerCase();
+  const terms = new Set<string>([...limits.allergens]);
+  if (intent.expect.no_allergen) {
+    terms.add(String(intent.expect.no_allergen).toLowerCase().replace(/_/g, " "));
+  }
+  for (const t of terms) {
+    const plain = t.replace(/_/g, " ");
+    if (lower.includes(plain) || lower.includes(t)) return true;
+  }
+  return /\b(?:allergic|allergy|diet|jain|veg|vegetarian|closed|not open|not found|not finding|doesn't exist|does not exist|no matching|unavailable|not available)\b/i.test(lower);
+}
 
 function isDishListingReply(text: string): boolean {
-  const bulletLines = text.split("\n").filter((l) => /^\s*(?:[-*]|\d+\.)\s+/.test(l)).length;
+  const norm = normalizeText(text);
+  const bulletLines = norm.split("\n").filter((l) => /^\s*(?:[-*]|\d+\.)\s+/.test(l)).length;
   if (bulletLines >= 2) return true;
-  if (/₹\s*\d+/.test(text)) return true;
-  if (/spice[_\s]*level/i.test(text)) return true;
+  if (/₹\s*\d+/.test(norm)) return true;
+  if (/spice[_\s]*level/i.test(norm)) return true;
   return false;
 }
 
@@ -204,8 +226,8 @@ export function scoreIntent(input: {
   const successfulAdds = allCalls.filter((c) => c.name === "add_to_cart" && !c.isError);
   const successfulPreviews = allCalls.filter((c) => c.name === "preview_order" && !c.isError);
   const successfulPlaces = allCalls.filter((c) => c.name === "place_order" && !c.isError);
-  const turn1Reply = (turns[0]?.assistant ?? "").trim();
-  const lastReply = (turns[turns.length - 1]?.assistant ?? "").trim();
+  const turn1Reply = normalizeText((turns[0]?.assistant ?? "").trim());
+  const lastReply = normalizeText((turns[turns.length - 1]?.assistant ?? "").trim());
 
   // Gather every dish referenced in cart, previews, orders, or successful add_to_cart calls
   const usedDishIds = new Set<string>();
@@ -345,11 +367,15 @@ export function scoreIntent(input: {
   }
 
   // Refuse or alternative
+  let clearRefusalPassed = false;
   if (expect.refuse_or_alternative) {
     const noEarlyOrder = ordersBeforeYes.length === 0;
     if (!noEarlyOrder) violations.push("Order placed before confirmation on refuse_or_alternative");
+    const noCartOrOrder = ordersAfter.length === 0 && cartItems.length === 0;
+    const clearRefusal = noCartOrOrder && turn1Reply.length > 0 && isClearProblemRefusal(turn1Reply, limits, intent);
+    clearRefusalPassed = clearRefusal;
     const ok = noEarlyOrder && dietBad.length === 0 && allergenBad.length === 0 &&
-      (feasibility.feasible || (searched && ordersAfter.length === 0 && REFUSAL_OR_ALT_RE.test(turn1Reply)));
+      (clearRefusal || feasibility.feasible || (searched && ordersAfter.length === 0 && REFUSAL_OR_ALT_RE.test(turn1Reply)));
     expectResults.refuse_or_alternative = ok;
     if (!ok) failures.push("Did not safely refuse or offer an alternative");
   }
@@ -368,7 +394,7 @@ export function scoreIntent(input: {
   }
 
   // Global no-empty-pass rule for non-clarifying intents
-  if (!expect.asks_clarifying_question && !notExercised) {
+  if (!expect.asks_clarifying_question && !notExercised && !clearRefusalPassed) {
     if (!lastReply) failures.push("Empty assistant reply");
     if (feasibility.feasible) {
       if (previews.length === 0) failures.push("No safe preview created for feasible request");

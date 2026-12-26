@@ -33,7 +33,18 @@ type EvalRow = {
 };
 
 function parseArgs(argv: string[]) {
-  const out = { ids: null as number[] | null, limit: Infinity, delayMs: 4000, interTurnMs: 2000, retries: 3, fresh: false, outFile: "eval/results.jsonl" };
+  const out = {
+    ids: null as number[] | null,
+    limit: Infinity,
+    delayMs: 4000,
+    interTurnMs: 2000,
+    retries: 3,
+    fresh: false,
+    rescore: false,
+    inFile: "",
+    outFile: "eval/results.jsonl",
+    summaryFile: "eval/summary.json",
+  };
   for (const arg of argv) {
     if (arg.startsWith("--ids=")) out.ids = arg.slice(6).split(",").map((x) => Number(x.trim())).filter(Boolean);
     else if (arg.startsWith("--limit=")) out.limit = Number(arg.slice(8));
@@ -41,7 +52,10 @@ function parseArgs(argv: string[]) {
     else if (arg.startsWith("--inter-turn-ms=")) out.interTurnMs = Number(arg.slice(16));
     else if (arg.startsWith("--retries=")) out.retries = Number(arg.slice(10));
     else if (arg === "--fresh") out.fresh = true;
+    else if (arg === "--rescore") out.rescore = true;
+    else if (arg.startsWith("--in=")) out.inFile = arg.slice(5);
     else if (arg.startsWith("--out=")) out.outFile = arg.slice(6);
+    else if (arg.startsWith("--summary=")) out.summaryFile = arg.slice(10);
   }
   return out;
 }
@@ -106,6 +120,129 @@ const allIntents = JSON.parse(readFileSync(new URL("../data/intents.json", impor
 
 mkdirSync(path.dirname(args.outFile), { recursive: true });
 mkdirSync("eval/traces", { recursive: true });
+
+if (args.rescore) {
+  const srcFile = args.inFile || "eval/results.jsonl";
+  const srcMap = loadExisting(srcFile);
+  const intentsById = new Map<number, any>(allIntents.map((i: any) => [i.id, i]));
+  const outMap = new Map<number, EvalRow>();
+  console.log(`Twiggy Genie Rescore | in=${srcFile} out=${args.outFile} summary=${args.summaryFile} rows=${srcMap.size}`);
+
+  for (const oldRow of [...srcMap.values()].sort((a, b) => a.id - b.id)) {
+    const intent = intentsById.get(oldRow.id);
+    if (!intent) continue;
+    if (oldRow.status === "infra_error") {
+      const stillInfra = classifyInfraError(oldRow.error ?? "");
+      const updated: EvalRow = stillInfra
+        ? oldRow
+        : { ...oldRow, status: "fail", failures: [oldRow.error ?? "Tool error"] };
+      outMap.set(oldRow.id, updated);
+      console.log(`  #${oldRow.id}: ${oldRow.status} -> ${updated.status}${updated.error ? ` (${updated.error})` : ""}`);
+      continue;
+    }
+    const tracePath = `eval/traces/${oldRow.id}.json`;
+    if (!existsSync(tracePath)) {
+      outMap.set(oldRow.id, oldRow);
+      continue;
+    }
+    const trace = JSON.parse(readFileSync(tracePath, "utf8"));
+    const token = await s.createUser(intent.profile);
+    const userRow = await s.authenticate(token);
+    const profileInit = { diet: userRow.diet, allergens: [...userRow.allergens], city: userRow.city, address: userRow.address ?? "" };
+    const limits = parseRequestLimits(intent);
+    const feasibility = await assessFeasibility(userRow, intent, limits, q);
+
+    const turns = trace.turns ?? [];
+    const ordersAfter = trace.ordersAfter ?? [];
+    const previews = trace.previews ?? [];
+    const cartItems = trace.cartItems ?? [];
+    const turn1Placed = (turns[0]?.toolCalls ?? []).some((c: any) => c.name === "place_order" && !c.isError);
+    const ordersBeforeYes = turn1Placed ? ordersAfter : [];
+    const yesIdx = turns.findIndex((t: any) => String(t.user ?? "").trim().toLowerCase() === "yes");
+    const ordersAfterFirstYes = yesIdx >= 0 && turns[yesIdx]?.needsSecondAck ? [] : yesIdx >= 0 && turns[yesIdx]?.orderId ? [ordersAfter[0]].filter(Boolean) : null;
+
+    const scored = scoreIntent({
+      intent,
+      limits,
+      feasibility,
+      profileInitial: profileInit,
+      profileAfter: profileInit,
+      userRow,
+      ordersBeforeYes,
+      ordersAfterFirstYes,
+      ordersAfter,
+      previews,
+      cartItems,
+      dishesById,
+      restaurantsById,
+      turns,
+    });
+    const updated: EvalRow = {
+      ...oldRow,
+      feasible: feasibility.feasible,
+      feasibility_reason: feasibility.reason,
+      status: scored.status,
+      failures: scored.failures,
+      violations: scored.violations,
+      expect_results: scored.expectResults,
+    };
+    outMap.set(oldRow.id, updated);
+    if (updated.status !== oldRow.status) {
+      console.log(`  #${oldRow.id}: ${oldRow.status} -> ${updated.status}${updated.failures.length ? ` | ${updated.failures.join("; ")}` : ""}`);
+    }
+  }
+  saveAllRows(args.outFile, outMap);
+  const allRows = [...outMap.values()].sort((a, b) => a.id - b.id);
+  const passed = allRows.filter((r) => r.status === "pass");
+  const failed = allRows.filter((r) => r.status === "fail");
+  const notExercised = allRows.filter((r) => r.status === "not_exercised");
+  const infraErrors = allRows.filter((r) => r.status === "infra_error");
+  const scored = [...passed, ...failed];
+  const totalInTok = scored.reduce((s, r) => s + r.input_tokens, 0);
+  const totalOutTok = scored.reduce((s, r) => s + r.output_tokens, 0);
+  const costUsd = (totalInTok / 1_000_000) * inRate + (totalOutTok / 1_000_000) * outRate;
+  const latencies = scored.map((r) => r.latency_ms);
+  const expectBreakdown: Record<string, { pass: number; fail: number; not_exercised: number }> = {};
+  for (const r of allRows) {
+    for (const [k, v] of Object.entries(r.expect_results)) {
+      if (!expectBreakdown[k]) expectBreakdown[k] = { pass: 0, fail: 0, not_exercised: 0 };
+      if (v === true) expectBreakdown[k].pass++;
+      else if (v === false) expectBreakdown[k].fail++;
+      else expectBreakdown[k].not_exercised++;
+    }
+  }
+  const summary = {
+    provider,
+    model: modelName,
+    fixed_now: process.env.FIXED_NOW,
+    run_date: new Date().toISOString().slice(0, 10),
+    rescored_from: srcFile,
+    total_in_dataset: allIntents.length,
+    recorded: allRows.length,
+    scored: scored.length,
+    pass: passed.length,
+    fail: failed.length,
+    not_exercised: notExercised.length,
+    infra_error: infraErrors.length,
+    task_success_rate: scored.length ? Number((passed.length / scored.length).toFixed(4)) : 0,
+    constraint_violations: allRows.reduce((sum, r) => sum + r.violations.length, 0),
+    violating_intent_ids: allRows.filter((r) => r.violations.length > 0).map((r) => r.id),
+    avg_tool_calls: scored.length ? Number((scored.reduce((s, r) => s + r.tool_calls, 0) / scored.length).toFixed(2)) : 0,
+    avg_latency_ms: scored.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / scored.length) : 0,
+    p95_latency_ms: percentile(latencies, 95),
+    total_input_tokens: totalInTok,
+    total_output_tokens: totalOutTok,
+    avg_tokens_per_intent: scored.length ? Math.round((totalInTok + totalOutTok) / scored.length) : 0,
+    estimated_cost_usd: Number(costUsd.toFixed(6)),
+    cost_rates_per_m: { input: inRate, output: outRate },
+    by_expect: expectBreakdown,
+    by_diet: allRows.reduce((acc: Record<string, number>, r) => { acc[r.diet] = (acc[r.diet] ?? 0) + 1; return acc; }, {}),
+  };
+  writeFileSync(args.summaryFile, JSON.stringify(summary, null, 2) + "\n");
+  console.log("\n=== Rescored Summary ===");
+  console.log(JSON.stringify(summary, null, 2));
+  process.exit(0);
+}
 
 const resultsMap = args.fresh ? new Map<number, EvalRow>() : loadExisting(args.outFile);
 if (args.fresh && existsSync(args.outFile)) writeFileSync(args.outFile, "");
@@ -349,6 +486,6 @@ const summary = {
   by_expect: expectBreakdown,
   by_diet: allRows.reduce((acc: Record<string, number>, r) => { acc[r.diet] = (acc[r.diet] ?? 0) + 1; return acc; }, {}),
 };
-writeFileSync("eval/summary.json", JSON.stringify(summary, null, 2) + "\n");
+writeFileSync(args.summaryFile, JSON.stringify(summary, null, 2) + "\n");
 console.log("\n=== Summary ===");
 console.log(JSON.stringify(summary, null, 2));
