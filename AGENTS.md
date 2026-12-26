@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Twiggy Genie: food ordering over MCP, plus a web agent. Requirements: `ProblemStatement.md` (source of truth) and `docs/PRD.md`. Design: `ARCHITECTURE.md`. Progress: `docs/TASKS.md`.
+Twiggy Genie: food ordering over MCP, plus a web agent. Requirements:`docs/PRD.md`. Design: `ARCHITECTURE.md`. Progress: `docs/TASKS.md`.
 
 ## Commands
 - `npm install`
