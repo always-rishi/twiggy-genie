@@ -23,7 +23,7 @@ button.danger { background: #b91c1c; }
 .row { display: flex; gap: 8px; align-items: center; }
 .error { color: #b91c1c; font-size: 13px; margin-top: 8px; }
 .muted { color: #64748b; font-size: 13px; }
-.chat-layout { display: grid; grid-template-columns: 200px 1fr 290px; gap: 16px; height: calc(100vh - 88px); }
+.chat-layout { display: grid; grid-template-columns: 200px 1fr 290px; gap: 16px; height: calc(100vh - 134px); }
 .sidebar, .cart-panel { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
 .constraints-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid #e2e8f0; background: #f8fafc; font-size: 12px; }
 .limit-pill { background: #e0f2fe; color: #075985; border-radius: 999px; padding: 2px 10px; font-weight: 500; }
@@ -50,4 +50,9 @@ th, td { text-align: left; padding: 8px; border-bottom: 1px solid #e2e8f0; }
 .chip-group { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .chip { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; border: 1px solid #cbd5e1; border-radius: 999px; padding: 4px 10px; cursor: pointer; }
 .chip input { width: auto; margin: 0; }
+.footer { text-align: right; padding: 6px 20px 10px; font-size: 12px; color: #64748b; line-height: 1.35; }
+.footer-title { font-family: Georgia, Cambria, "Times New Roman", serif; font-size: 13px; color: #475569; }
+.footer-rishi { font-weight: 700; color: #1f2937; }
+.footer-handle { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-style: italic; font-size: 11px; font-weight: 600; color: #0f766e; letter-spacing: 0.04em; }
+.footer-handle:hover { text-decoration: underline; }
 @media (max-width: 960px) { .chat-layout { grid-template-columns: 1fr; height: auto; } }

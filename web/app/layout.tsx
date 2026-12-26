@@ -22,6 +22,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </nav>
         </header>
         {children}
+        <footer className="footer">
+          <div className="footer-title">Build by <span className="footer-rishi">Rishi</span></div>
+          <a href="https://github.com/always-rishi" target="_blank" rel="noopener noreferrer" className="footer-handle">
+            &ldquo;always-Rishi&rdquo;
+          </a>
+        </footer>
       </body>
     </html>
   );
