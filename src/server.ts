@@ -97,6 +97,8 @@ const sendErr = (res: express.Response, e: unknown) => {
 const dietSchema = z.enum(["veg", "jain", "eggetarian", "nonveg"]);
 const passwordSchema = str.min(8).refine((p) => Buffer.byteLength(p, "utf8") <= 72, "Password must be at most 72 bytes");
 const latSchema = n.finite().min(-90).max(90), lngSchema = n.finite().min(-180).max(180);
+
+app.get("/health", (_req, res) => { res.json({ ok: true }); });
 const profile = z.object({ diet: dietSchema, allergens: z.array(str).default([]), city: str, budget: n.int().positive().optional() });
 const signupSchema = z.object({
   email: str.email().max(254), password: passwordSchema, diet: dietSchema,

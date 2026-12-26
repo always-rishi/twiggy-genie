@@ -1,29 +1,35 @@
 # Architecture
 
-Status: the service layer, MCP server, token endpoint, accounts, REST commerce API, Genie (5a + 5b: in-process MCP agent on Gemini/Groq, SSE streaming, live cart panel, server-owned confirmation & double-ack), migrations and database are built. Evals and deployment are planned.
+Status: core service layer, MCP server, token endpoint, accounts, REST commerce API, Genie web agent (in-process MCP on Groq/Gemini, SSE streaming, live cart panel, server-owned confirmation & double-ack), migrations, health check, and eval harness are built. Deployment and final eval run are pending.
 
 ```mermaid
 flowchart LR
-  C[Claude, Cursor, Inspector] -->|MCP + bearer token| M[MCP /mcp]
-  U[Browser] --> G[Genie, planned]
-  G -->|MCP| M
-  G -->|login, confirm| A[REST API, planned]
-  M --> S[service.ts: rules]
-  A --> S
-  S --> D[(Postgres)]
+  C[Claude, Cursor, Inspector] -->|Streamable HTTP + Bearer| M[Express /mcp]
+  U[Browser] -->|Same-origin /api/*| V[Vercel: Next.js web/]
+  V -->|HTTPS rewrite + cookies/CSRF| A[Render: Express API]
+  A -->|runGenieTurn| G[Genie Agent]
+  G -->|InMemoryTransport| M2[createMcpServer]
+  A --> S[service.ts: rules]
+  M --> S
+  M2 --> S
+  S --> D[(Neon Postgres / PGlite locally)]
 ```
 
 ## Stack
-TypeScript, Express, official MCP SDK, zod, Neon Postgres (PGlite without `DATABASE_URL`). Planned: Next.js, Vercel AI SDK, Gemini or Groq.
+- **Runtime:** Node.js `24.x`, TypeScript (`tsx`).
+- **API & MCP:** Express 4, official `@modelcontextprotocol/sdk` (`StreamableHTTPServerTransport` and `InMemoryTransport`), `zod` `^3.25.76`, `bcryptjs`.
+- **Database:** Neon Postgres (`pg`) when `DATABASE_URL` is set; in-memory PGlite otherwise. Versioned migrations in `schema_migrations` (`1`, `2`, `3`).
+- **Genie web app (`web/`):** Next.js 15 App Router, React 19, `compress: false`, `/api/*` rewrite to `API_URL`.
+- **LLM:** Vercel AI SDK (`ai@7`), `@ai-sdk/groq` (`openai/gpt-oss-120b` in evals) or `@ai-sdk/google`, selected by `LLM_PROVIDER`.
 
 ## Data model
 | Table | Holds |
 |---|---|
-| restaurants, dishes | Seeded catalogue |
-| users | Email, password hash, diet, allergens, city, budget, address, coordinates (nullable legacy `token_hash`) |
+| restaurants, dishes | Seeded catalogue (120 restaurants, 3,000 dishes; ids preserved) |
+| users | Email, bcrypt password hash, diet, normalized allergens, city, budget, address, coordinates |
 | sessions | Hashed session token, CSRF token, expiry |
 | mcp_tokens | Hashed revocable bearer tokens per user (eval and user-created) |
-| schema_migrations | Applied migration versions |
+| schema_migrations | Applied migration versions (`1`–`3`) |
 | cart_items | Quantity per user and dish |
 | cart_exclusions | Request-level excluded allergens accumulated until the cart is emptied |
 | previews | Confirmation id, user, cart hash, total, expiry, used, stored `exclude_allergens` |
@@ -32,26 +38,33 @@ TypeScript, Express, official MCP SDK, zod, Neon Postgres (PGlite without `DATAB
 | messages | Conversation history (`role`, `content`, tool `trace`) |
 
 ## Key decisions
-**One rules layer.** Prompts can be ignored or injected; code in `service.ts` cannot be talked out of a check.
+**One rules layer.** Prompts can be ignored or injected; code in `service.ts` cannot be talked out of a check. All MCP, REST, and Genie calls go through it.
 
-**Confirmation id.** `preview_order` stores a random id with a hash of the cart, for 5 minutes. `place_order` consumes it in one atomic update, so it works once and only for that user and cart.
+**Transactions & fresh profile locking.** `addToCart`, `preview`, and `place` run inside `tx()` with `SELECT * FROM users WHERE id=$1 FOR UPDATE` so concurrent requests serialize per user and always read fresh diet/allergen/city values. `cancel` uses a single conditional `UPDATE`.
 
-**Approval.** The id proves a preview happened, not that a human agreed. In Genie, the model never gets `place_order`; server code calls it only on a `Confirm` button click (`POST /api/chat/confirm`) or a clear standalone `"yes"` to the latest `pending_preview` (any other message or cart edit clears it; totals above ₹2,000 require two explicit confirmations). External clients rely on their own approval prompt.
+**Confirmation id.** `preview_order` stores a random id with a cart hash and stored `exclude_allergens` for 5 minutes. `place_order` consumes it atomically inside the transaction, so it works once and only for that user and exact cart.
 
-**Injection.** Descriptions are never loaded. Names are returned as data. No tool changes the address.
+**Approval.** The id proves a preview happened, not that a human agreed. In Genie, the model never gets `place_order`; server code calls it only on a `Confirm` click (`POST /api/chat/confirm`) or a clear standalone `"yes"` to the latest `pending_preview` (any other message, non-preview turn, or cart edit clears it). Totals above ₹2,000 require two explicit confirmations.
 
-**Ask or act (planned).** Ask one question only when a missing detail would change the order. Otherwise act and state assumptions.
+**Constraint injection & null safety.** Spending caps and allergen mentions (`no peanuts`, `I am allergic to X`, synonyms, broad `nut`/`nuts`) are extracted deterministically and injected into MCP tool calls even if the model omits them. Optional arguments accept `null` in model-facing schemas and are stripped before reaching MCP. An empty search using `query`/`cuisine` retries once without them while keeping all safety/price limits.
 
-**Simulator.** Status is derived from elapsed time, so no timers and it survives restarts.
+**Injection.** Restaurant descriptions are never loaded or sent to a model. Names are returned as data. No tool changes the address.
 
-**ETA.** Prep time plus straight-line distance at 20 km/h.
+**Ask or act.** Underspecified requests (no dish, cuisine, meal, taste, diet, allergy, or budget on an empty cart with no history) withhold search/cart tools so the model asks exactly one short clarifying question. Otherwise it acts and states only facts present in tool results.
 
-## MCP transport
-Stateless Streamable HTTP: a new server and transport per POST, bound to the authenticated user.
+**Simulator.** Status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) is derived from elapsed time (`SIM_STEP_SEC`), so no timers are needed and it survives restarts.
+
+**ETA.** Prep time plus straight-line Haversine distance at 20 km/h.
+
+**Proxy & rate limits.** `TRUST_PROXY` is configurable (default `1`, never `true`). Login limits by `email + IP`; eval token, signup, and chat have separate limiters.
+
+## Eval results
+> **PLACEHOLDER — Final eval results pending.**
+> Scored from DB state and tool traces (no empty passes, impossible requests checked against DB, `not_exercised` for un-triggerable `> ₹2,000`, `infra_error` separated from agent failures).
+> Update this section after the full post-fix eval run (`eval/summary.json`).
 
 ## Known gaps
-- In-memory rate limits (`eval/token`, `login`, `signup`) reset on restart and are per process.
-- Not yet verified on Neon or in a desktop MCP client.
-
-## Planned evals
-Fresh user per intent, fixed clock, scored from database state and tool traces.
+- In-memory rate limits (`eval/token`, `login`, `signup`, `chat`) reset on restart and are per process.
+- Render free tier sleeps after idle (~30–60s cold start).
+- Direct `/mcp` calls and Vercel-rewritten `/api/*` calls have different proxy hop counts; validate `TRUST_PROXY` after deploying.
+- Not yet verified on live Neon, Render, Vercel, or in Claude Desktop/Cursor.

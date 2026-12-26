@@ -8,6 +8,18 @@ process.env.EVAL_TOKEN_WINDOW_MS = "60000";
 
 const { app } = await import("../src/server.js");
 
+test("GET /health returns 200 { ok: true }", async () => {
+  const http = app.listen(0);
+  const base = `http://localhost:${(http.address() as any).port}`;
+  try {
+    const res = await fetch(`${base}/health`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+  } finally {
+    http.close();
+  }
+});
+
 test("rate limits /api/eval/token per client IP using trust proxy", async () => {
   const http = app.listen(0);
   const base = `http://localhost:${(http.address() as any).port}`;
