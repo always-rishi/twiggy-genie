@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import NavAuth from "./NavAuth";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -17,7 +18,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <Link href="/chat">Chat</Link>
             <Link href="/profile">Profile</Link>
             <Link href="/tokens">MCP Tokens</Link>
-            <Link href="/login">Login</Link>
+            <NavAuth />
           </nav>
         </header>
         {children}

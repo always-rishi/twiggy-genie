@@ -29,6 +29,12 @@ type PendingPreview = {
 type OrderState = { order_id: string; status: string; total: number };
 type Conv = { id: string; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
 
+const EXAMPLE_PROMPTS = [
+  "Spicy veg under ₹300, no peanuts",
+  "Light jain lunch",
+  "Something nice",
+];
+
 // Safe inline markdown renderer (no raw HTML / dangerouslySetInnerHTML).
 function renderInline(line: string, keyPrefix: string) {
   const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
@@ -323,10 +329,25 @@ export default function ChatPage() {
             </div>
           )}
           <div className="messages">
-            {messages.length === 0 && <p className="muted">Tell Twiggy Genie what you want (e.g. &ldquo;spicy veg under ₹300, no peanuts&rdquo;).</p>}
+            {messages.length === 0 && (
+              <div>
+                <p className="muted" style={{ marginTop: 0 }}>Tell Twiggy Genie what you want, or try an example:</p>
+                <div className="chip-group">
+                  {EXAMPLE_PROMPTS.map((prompt) => (
+                    <button key={prompt} type="button" className="chip-btn" onClick={() => setInput(prompt)}>
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             {messages.map((m, i) => (
               <div key={m.id ?? i} className={`msg ${m.role}`}>
-                <div>{m.content ? (m.role === "assistant" ? renderSafeText(m.content) : m.content) : (streaming && i === messages.length - 1 ? "..." : "")}</div>
+                <div>
+                  {m.content
+                    ? (m.role === "assistant" ? renderSafeText(m.content) : m.content)
+                    : (streaming && i === messages.length - 1 ? <span className="muted">Thinking...</span> : "")}
+                </div>
                 {m.trace && m.trace.length > 0 && (
                   <details className="trace" open={streaming && i === messages.length - 1}>
                     <summary>Tools ({m.trace.length})</summary>
