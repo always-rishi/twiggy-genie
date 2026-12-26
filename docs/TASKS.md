@@ -33,12 +33,12 @@
 - [x] Verify streaming works through Next.js rewrite
 - [x] Mock-model tests for 5a
 ### 5b. Cart panel, confirmation & multi-turn
-- [ ] Live cart panel alongside `/chat` with qty controls and `Preview` / `Confirm` buttons
-- [ ] Server-owned `place_order` via Confirm button or clear standalone `"yes"` (reject `"yes but change it"` etc.)
-- [ ] Stale `"yes"`: places an order only if the preview was the last thing shown; any other message or assistant turn clears `pending_preview`
-- [ ] Render the preview card strictly from the `preview_order` result, never from model text
-- [ ] Two-step explicit confirmation above ₹2,000
-- [ ] Post-placement order status card (track & cancel) and multi-turn mock-model tests
+- [x] Live cart panel alongside `/chat` with qty controls and `Preview` / `Confirm` buttons
+- [x] Server-owned `place_order` via Confirm button or clear standalone `"yes"` (reject `"yes but change it"` etc.)
+- [x] Stale `"yes"`: places an order only if the preview was the last thing shown; any other message or assistant turn clears `pending_preview`
+- [x] Render the preview card strictly from the `preview_order` result, never from model text
+- [x] Two-step explicit confirmation above ₹2,000
+- [x] Post-placement order status card (track & cancel) and multi-turn mock-model tests
 ## 6. Evals (M6)
 - [ ] `npm run eval`, fixed clock, fresh user per intent
 - [ ] Metrics and traces; results in README

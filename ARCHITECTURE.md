@@ -1,6 +1,6 @@
 # Architecture
 
-Status: the service layer, MCP server, token endpoint, accounts, REST commerce API, Genie 5a (in-process MCP agent, SSE streaming, Next.js screens & tool trace), migrations and database are built. Genie 5b (live cart panel, confirmation & multi-turn polish) and evals are planned.
+Status: the service layer, MCP server, token endpoint, accounts, REST commerce API, Genie (5a + 5b: in-process MCP agent on Gemini/Groq, SSE streaming, live cart panel, server-owned confirmation & double-ack), migrations and database are built. Evals and deployment are planned.
 
 ```mermaid
 flowchart LR
@@ -36,7 +36,7 @@ TypeScript, Express, official MCP SDK, zod, Neon Postgres (PGlite without `DATAB
 
 **Confirmation id.** `preview_order` stores a random id with a hash of the cart, for 5 minutes. `place_order` consumes it in one atomic update, so it works once and only for that user and cart.
 
-**Approval.** The id proves a preview happened, not that a human agreed. In Genie (planned), the model gets no `place_order`; server code calls it after the user's click or "yes". External clients rely on their own approval prompt; `acknowledged_total` can be filled in by the model.
+**Approval.** The id proves a preview happened, not that a human agreed. In Genie, the model never gets `place_order`; server code calls it only on a `Confirm` button click (`POST /api/chat/confirm`) or a clear standalone `"yes"` to the latest `pending_preview` (any other message or cart edit clears it; totals above ₹2,000 require two explicit confirmations). External clients rely on their own approval prompt.
 
 **Injection.** Descriptions are never loaded. Names are returned as data. No tool changes the address.
 

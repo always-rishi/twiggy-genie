@@ -45,11 +45,115 @@ function start() {
 }
 const cookiePair = (res: Response) => (res.headers.get("set-cookie") ?? "").split(";")[0];
 
-test("GEMINI_MODEL is required when no mock model is passed", async () => {
+test("LLM_PROVIDER selects groq/gemini and validates required env vars", async () => {
   const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
   const u = await s.authenticate(tok);
-  delete process.env.GEMINI_MODEL;
-  await assert.rejects(() => agent.runGenieTurn({ user: u, message: "hi" }), /GEMINI_MODEL/);
+  const orig = {
+    LLM_PROVIDER: process.env.LLM_PROVIDER,
+    GEMINI_MODEL: process.env.GEMINI_MODEL,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GROQ_MODEL: process.env.GROQ_MODEL,
+    GROQ_API_KEY: process.env.GROQ_API_KEY,
+  };
+  try {
+    process.env.LLM_PROVIDER = "gemini";
+    delete process.env.GEMINI_MODEL;
+    await assert.rejects(() => agent.runGenieTurn({ user: u, message: "hi" }), /GEMINI_MODEL/);
+
+    process.env.LLM_PROVIDER = "groq";
+    delete process.env.GROQ_MODEL;
+    delete process.env.GROQ_API_KEY;
+    await assert.rejects(() => agent.runGenieTurn({ user: u, message: "hi" }), /GROQ_MODEL/);
+
+    process.env.GROQ_MODEL = "llama-3.3-70b-versatile";
+    await assert.rejects(() => agent.runGenieTurn({ user: u, message: "hi" }), /GROQ_API_KEY/);
+
+    process.env.GROQ_API_KEY = "gsk-test-fake";
+    assert.ok(agent.getDefaultModel());
+
+    process.env.LLM_PROVIDER = "unknown";
+    assert.throws(() => agent.getDefaultModel(), /Unsupported LLM_PROVIDER/);
+  } finally {
+    for (const [k, v] of Object.entries(orig)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test("model errors (403, 429) return clean messages without leaking secrets and leave no empty assistant bubble", async () => {
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "gsk-super-secret-value";
+  try {
+    const f403 = agent.formatModelError({ statusCode: 403, message: "free tier not available gsk-super-secret-value" });
+    assert.equal(f403.status, 502);
+    assert.match(f403.message, /rejected the request/i);
+    assert.ok(!f403.message.includes("gsk-super-secret-value"));
+
+    const f429 = agent.formatModelError({ statusCode: 429, message: "rate limit exceeded gsk-super-secret-value" });
+    assert.equal(f429.status, 429);
+    assert.match(f429.message, /rate limit/i);
+    assert.ok(!f429.message.includes("gsk-super-secret-value"));
+
+    const { base, close } = start();
+    try {
+      const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+      const u = await s.authenticate(tok);
+      const errModel = new MockLanguageModelV4({
+        doStream: async () => ({
+          stream: simulateReadableStream({
+            chunks: [{ type: "error" as const, error: Object.assign(new Error("free tier not available"), { statusCode: 403 }) }],
+          }),
+        }),
+      });
+      const conv = await agent.createConversation(u.id);
+      await assert.rejects(
+        () => agent.runGenieTurn({ user: u, conversationId: conv.id, message: "hi", model: errModel }),
+        /rejected the request/i
+      );
+      const loaded = await agent.getConversation(u.id, conv.id);
+      // Only the user message is saved; no empty assistant bubble!
+      assert.equal(loaded.messages.length, 1);
+      assert.equal(loaded.messages[0].role, "user");
+
+      const rateModel = new MockLanguageModelV4({
+        doStream: async () => { throw Object.assign(new Error("Too many requests"), { statusCode: 429 }); },
+      });
+      await assert.rejects(
+        () => agent.runGenieTurn({ user: u, conversationId: conv.id, message: "again", model: rateModel }),
+        /rate limit/i
+      );
+    } finally {
+      close();
+    }
+  } finally {
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("compactToolResult trims search and menu results for low-TPM providers", () => {
+  const bigSearch = {
+    restaurants: Array.from({ length: 10 }, (_, i) => ({
+      restaurant_id: `R${i}`, name: `Rest ${i}`, cuisine: "South Indian", rating: 4.5,
+      dishes: Array.from({ length: 4 }, (_, j) => ({
+        dish_id: `D${i}_${j}`, name: `Dish ${j}`, price: 150, spice_level: 2, veg_type: "veg", allergens: [], rating: 4.2, eta_minutes: 25,
+      })),
+    })),
+  };
+  const cSearch = agent.compactToolResult("search_restaurants", bigSearch);
+  assert.equal(cSearch.restaurants.length, 5);
+  assert.equal(cSearch.truncated, true);
+  assert.equal(cSearch.restaurants[0].dishes.length, 3);
+  assert.equal("rating" in cSearch.restaurants[0].dishes[0], false);
+
+  const bigMenu = {
+    restaurant_id: "R001", name: "Test", open: true, hidden_for_safety: 2,
+    dishes: Array.from({ length: 25 }, (_, i) => ({ dish_id: `D${i}`, name: `D${i}`, price: 100, spice_level: 1, veg_type: "veg", allergens: [], rating: 4 })),
+  };
+  const cMenu = agent.compactToolResult("get_menu", bigMenu);
+  assert.equal(cMenu.dishes.length, 15);
+  assert.equal(cMenu.truncated_from, 25);
 });
 
 test("deterministic constraint extraction handles caps, allergies, synonyms, and ignores minutes/non-allergens", () => {
@@ -211,6 +315,153 @@ test("conversation/chat routes enforce auth, CSRF, cross-user isolation, and rat
     assert.match(await r1.text(), /GEMINI_MODEL/);
     assert.equal((await chat()).status, 200);
     assert.equal((await chat()).status, 429);
+  } finally {
+    close();
+  }
+});
+
+test("isClearYes accepts standalone affirmatives and rejects qualified or negative replies", () => {
+  for (const ok of ["yes", "Yes!", "yep", "yeah", "confirm", "go ahead", "place it", "place the order", "yes please", "ok confirm"]) {
+    assert.equal(agent.isClearYes(ok), true, ok);
+  }
+  for (const no of ["yes but change it", "yes, add garlic bread", "yes?", "maybe yes", "no", "wait", "actually under 300"]) {
+    assert.equal(agent.isClearYes(no), false, no);
+  }
+});
+
+test("newer spending limit replaces old cap and 'I am allergic to X' is detected", () => {
+  const c1 = agent.extractConstraints("I am allergic to peanuts, under ₹500");
+  assert.equal(c1.max_total, 500);
+  assert.deepEqual(c1.exclude_allergens, ["peanut"]);
+
+  const c2 = agent.extractConstraints("actually under ₹300, I'm allergic to milk and cashews", c1);
+  assert.equal(c2.max_total, 300);
+  assert.deepEqual(c2.exclude_allergens?.sort(), ["dairy", "peanut", "tree_nut"]);
+
+  const c3 = agent.extractConstraints("okay budget ₹600", c2);
+  assert.equal(c3.max_total, 600);
+  assert.deepEqual(c3.exclude_allergens?.sort(), ["dairy", "peanut", "tree_nut"]);
+
+  const c4 = agent.extractConstraints("I have a shellfish allergy");
+  assert.deepEqual(c4.exclude_allergens, ["shellfish"]);
+});
+
+test("underspecified requests withhold search tools so model asks one clarifying question", async () => {
+  assert.equal(agent.isUnderspecifiedRequest("something nice", {}, { items: [] }, false), true);
+  assert.equal(agent.isUnderspecifiedRequest("I'm hungry, suggest something good", {}, { items: [] }, false), true);
+  assert.equal(agent.isUnderspecifiedRequest("something spicy", {}, { items: [] }, false), false);
+  assert.equal(agent.isUnderspecifiedRequest("biryani", {}, { items: [] }, false), false);
+  assert.equal(agent.isUnderspecifiedRequest("something under ₹300", { max_total: 300 }, { items: [] }, false), false);
+  assert.equal(agent.isUnderspecifiedRequest("dinner", {}, { items: [] }, false), false);
+  assert.equal(agent.isUnderspecifiedRequest("no peanuts", { exclude_allergens: ["peanut"] }, { items: [] }, false), false);
+  assert.equal(agent.isUnderspecifiedRequest("something nice", {}, { items: [] }, true), false);
+
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+  let seenTools: number = -1;
+  let seenSystem = "";
+  const askModel = new MockLanguageModelV4({
+    doStream: async (opts: any) => {
+      seenTools = (opts.tools ?? []).length;
+      const sys = opts.prompt.find((m: any) => m.role === "system");
+      seenSystem = typeof sys?.content === "string" ? sys.content : JSON.stringify(sys?.content ?? "");
+      return textStep("What cuisine, taste, or budget would you like?");
+    },
+  });
+  const res = await agent.runGenieTurn({ user: u, message: "something nice", model: askModel });
+  assert.equal(seenTools, 0, "search tools must be withheld for vague request");
+  assert.equal(res.toolCalls.length, 0);
+  assert.match(seenSystem, /ONLY facts found in tool results/i);
+  assert.match(seenSystem, /Do NOT use markdown tables/i);
+  assert.match(res.text, /\?/);
+});
+
+test("clear yes places order, 'yes but change it' and stale yes do not, and >2000 requires double ack", async () => {
+  const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+  const [dish] = await q(`select d.id, d.price from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' and d.price<=400 limit 1`);
+  const [expDish] = await q(`select d.id, d.price from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' order by d.price desc limit 1`);
+
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+
+  // 1. Preview <= 2000, then "yes but change it" clears pending_preview and routes to model (no order placed!)
+  await s.addToCart(u, dish.id, 1, "set");
+  const conv = await agent.createConversation(u.id);
+  await agent.previewForConversation(u, conv.id);
+  const notYesModel = new MockLanguageModelV4({ doStream: async () => textStep("Sure, what would you like to change?") });
+  const rQualified = await agent.runGenieTurn({ user: u, conversationId: conv.id, message: "yes but change it", model: notYesModel });
+  assert.equal(rQualified.order, null);
+  assert.equal((await agent.getConversation(u.id, conv.id)).conversation.pending_preview, null);
+
+  // 2. Stale "yes": preview, then unrelated turn clears pending_preview, then "yes" does NOT place order
+  await agent.previewForConversation(u, conv.id);
+  const chatModel = new MockLanguageModelV4({ doStream: async () => textStep("It is spicy level 2.") });
+  await agent.runGenieTurn({ user: u, conversationId: conv.id, message: "how spicy is it?", model: chatModel });
+  assert.equal((await agent.getConversation(u.id, conv.id)).conversation.pending_preview, null);
+  const staleYesModel = new MockLanguageModelV4({ doStream: async () => textStep("Please preview first.") });
+  const rStale = await agent.runGenieTurn({ user: u, conversationId: conv.id, message: "yes", model: staleYesModel });
+  assert.equal(rStale.order, null);
+
+  // 3. Fresh preview + clear "yes" places order via server-side place_order
+  await agent.previewForConversation(u, conv.id);
+  const rPlaced = await agent.runGenieTurn({ user: u, conversationId: conv.id, message: "yes!", model: staleYesModel });
+  assert.equal(rPlaced.order?.status, "PLACED");
+  assert.equal(rPlaced.toolCalls[0].name, "place_order");
+
+  // 4. High-value (> ₹2,000) requires TWO explicit confirmations via typed "yes"
+  await s.addToCart(u, expDish.id, 9, "set");
+  const hvPrev = await agent.previewForConversation(u, conv.id);
+  assert.equal(hvPrev.needs_high_value_ack, true);
+  const ack1 = await agent.runGenieTurn({ user: u, conversationId: conv.id, message: "yes" });
+  assert.equal(ack1.order, null);
+  assert.equal(ack1.needsSecondAck, true);
+  const ack2 = await agent.runGenieTurn({ user: u, conversationId: conv.id, message: "confirm" });
+  assert.equal(ack2.order?.status, "PLACED");
+  assert.equal(ack2.toolCalls[0].args.acknowledged_total, hvPrev.total);
+});
+
+test("REST /api/chat/preview and /api/chat/confirm enforce CSRF, cart-edit invalidation, double-ack, and isolation", async () => {
+  const { base, close } = start();
+  try {
+    const signup = async (email: string) => {
+      const r = await fetch(`${base}/api/auth/signup`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password: "password123", diet: "veg", city: "Bengaluru" }),
+      });
+      const b = (await r.json()) as any;
+      return { cookie: cookiePair(r), csrf: b.csrf_token as string };
+    };
+    const A = await signup("conf-a@example.com");
+    const B = await signup("conf-b@example.com");
+    const hdrA = { "content-type": "application/json", cookie: A.cookie, "x-csrf-token": A.csrf };
+    const hdrB = { "content-type": "application/json", cookie: B.cookie, "x-csrf-token": B.csrf };
+
+    const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+    const [expDish] = await q(`select d.id from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' order by d.price desc limit 1`);
+    const convId = ((await (await fetch(`${base}/api/conversations`, { method: "POST", headers: hdrA, body: "{}" })).json()) as any).conversation.id;
+
+    // Add > ₹2,000 item and preview
+    await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: expDish.id, quantity: 9, mode: "set" }) });
+    const pRes = await fetch(`${base}/api/chat/preview`, { method: "POST", headers: hdrA, body: JSON.stringify({ conversation_id: convId }) });
+    assert.equal(pRes.status, 200);
+    const pv = ((await pRes.json()) as any).pending_preview;
+
+    // Isolation: B cannot preview or confirm A's conversation
+    assert.equal((await fetch(`${base}/api/chat/preview`, { method: "POST", headers: hdrB, body: JSON.stringify({ conversation_id: convId }) })).status, 404);
+    assert.equal((await fetch(`${base}/api/chat/confirm`, { method: "POST", headers: hdrB, body: JSON.stringify({ conversation_id: convId, confirmation_id: pv.confirmation_id }) })).status, 404);
+
+    // Cart edit invalidates pending_preview
+    await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: expDish.id, quantity: 8, mode: "set" }) });
+    assert.equal((await fetch(`${base}/api/chat/confirm`, { method: "POST", headers: hdrA, body: JSON.stringify({ conversation_id: convId, confirmation_id: pv.confirmation_id }) })).status, 400);
+
+    // Fresh preview -> confirm 1 (needs 2nd ack) -> wrong ack rejected -> confirm 2 places order
+    const pv2 = ((await (await fetch(`${base}/api/chat/preview`, { method: "POST", headers: hdrA, body: JSON.stringify({ conversation_id: convId }) })).json()) as any).pending_preview;
+    const c1 = (await (await fetch(`${base}/api/chat/confirm`, { method: "POST", headers: hdrA, body: JSON.stringify({ conversation_id: convId, confirmation_id: pv2.confirmation_id }) })).json()) as any;
+    assert.equal(c1.needsSecondAck, true);
+    assert.equal(c1.order, null);
+    assert.equal((await fetch(`${base}/api/chat/confirm`, { method: "POST", headers: hdrA, body: JSON.stringify({ conversation_id: convId, confirmation_id: pv2.confirmation_id, acknowledged_total: 1 }) })).status, 400);
+    const c2 = (await (await fetch(`${base}/api/chat/confirm`, { method: "POST", headers: hdrA, body: JSON.stringify({ conversation_id: convId, confirmation_id: pv2.confirmation_id, acknowledged_total: pv2.total }) })).json()) as any;
+    assert.equal(c2.order?.status, "PLACED");
   } finally {
     close();
   }

@@ -6,7 +6,66 @@ import { apiFetch, fetchMe, formatError, getCsrfToken } from "@/lib/api";
 
 type TraceEntry = { name: string; args: unknown; result?: unknown; isError?: boolean };
 type ChatMsg = { id?: string; role: "user" | "assistant"; content: string; trace?: TraceEntry[] };
-type Conv = { id: string; updated_at: number };
+type Constraints = { max_total?: number; exclude_allergens?: string[] };
+type CartItem = { dish_id: string; name: string; qty: number; price: number; line_total: number };
+type CartState = { items: CartItem[]; total: number; over_budget: boolean };
+type PreviewResult = {
+  confirmation_id: string;
+  items: CartItem[];
+  total: number;
+  over_budget: boolean;
+  eta_minutes: number;
+  needs_high_value_ack: boolean;
+  expires_in_seconds: number;
+  exclude_allergens?: string[];
+};
+type PendingPreview = {
+  confirmation_id: string;
+  total: number;
+  needs_high_value_ack: boolean;
+  high_value_acked_once: boolean;
+  preview: PreviewResult;
+};
+type OrderState = { order_id: string; status: string; total: number };
+type Conv = { id: string; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
+
+// Safe inline markdown renderer (no raw HTML / dangerouslySetInnerHTML).
+function renderInline(line: string, keyPrefix: string) {
+  const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
+  return parts.map((p, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    if (p.startsWith("**") && p.endsWith("**") && p.length > 4) return <strong key={key}>{p.slice(2, -2)}</strong>;
+    if (p.startsWith("`") && p.endsWith("`") && p.length > 2) return <code key={key}>{p.slice(1, -1)}</code>;
+    if (p.startsWith("*") && p.endsWith("*") && p.length > 2) return <em key={key}>{p.slice(1, -1)}</em>;
+    return p;
+  });
+}
+
+function renderSafeText(text: string) {
+  const lines = text.replace(/^#{1,6}\s+/gm, "").split("\n");
+  const blocks: React.ReactNode[] = [];
+  let bullets: string[] = [];
+  const flushBullets = (idx: number) => {
+    if (!bullets.length) return;
+    blocks.push(
+      <ul key={`ul-${idx}`}>
+        {bullets.map((b, bi) => <li key={bi}>{renderInline(b, `b-${idx}-${bi}`)}</li>)}
+      </ul>
+    );
+    bullets = [];
+  };
+  lines.forEach((raw, idx) => {
+    const m = raw.match(/^\s*[-*]\s+(.*)$/);
+    if (m) {
+      bullets.push(m[1]);
+    } else {
+      flushBullets(idx);
+      if (raw.trim()) blocks.push(<div key={`p-${idx}`}>{renderInline(raw, `p-${idx}`)}</div>);
+    }
+  });
+  flushBullets(lines.length);
+  return blocks.length ? blocks : text;
+}
 
 export default function ChatPage() {
   const router = useRouter();
@@ -14,8 +73,13 @@ export default function ChatPage() {
   const [convs, setConvs] = useState<Conv[]>([]);
   const [convId, setConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [constraints, setConstraints] = useState<Constraints>({});
+  const [cart, setCart] = useState<CartState>({ items: [], total: 0, over_budget: false });
+  const [pending, setPending] = useState<PendingPreview | null>(null);
+  const [order, setOrder] = useState<OrderState | null>(null);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [busyCart, setBusyCart] = useState(false);
   const [error, setError] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -25,16 +89,25 @@ export default function ChatPage() {
     return res.conversations;
   }
 
+  async function refreshCart() {
+    const c = await apiFetch<CartState>("/api/cart");
+    setCart(c);
+  }
+
   async function openConv(id: string) {
     const res = await apiFetch<{ conversation: Conv; messages: ChatMsg[] }>(`/api/conversations/${id}`);
     setConvId(res.conversation.id);
     setMessages(res.messages);
+    setConstraints(res.conversation.constraints ?? {});
+    setPending(res.conversation.pending_preview ?? null);
+    setOrder(null);
+    await refreshCart();
   }
 
   useEffect(() => {
     fetchMe().then(async (me) => {
       if (!me) { router.replace("/login"); return; }
-      const list = await refreshConvs();
+      const [list] = await Promise.all([refreshConvs(), refreshCart()]);
       if (list.length > 0) await openConv(list[0].id);
       setLoading(false);
     });
@@ -42,12 +115,105 @@ export default function ChatPage() {
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, streaming]);
 
+  async function ensureConv(): Promise<string> {
+    if (convId) return convId;
+    const res = await apiFetch<{ conversation: Conv }>("/api/conversations", { method: "POST", body: "{}" });
+    setConvId(res.conversation.id);
+    await refreshConvs();
+    return res.conversation.id;
+  }
+
   async function onNewChat() {
     setError("");
     const res = await apiFetch<{ conversation: Conv }>("/api/conversations", { method: "POST", body: "{}" });
     setConvId(res.conversation.id);
     setMessages([]);
-    await refreshConvs();
+    setConstraints({});
+    setPending(null);
+    setOrder(null);
+    await Promise.all([refreshConvs(), refreshCart()]);
+  }
+
+  async function onChangeQty(dishId: string, nextQty: number) {
+    setError(""); setBusyCart(true);
+    try {
+      const c = await apiFetch<CartState>("/api/cart/items", {
+        method: "POST",
+        body: JSON.stringify({ dish_id: dishId, quantity: Math.max(0, nextQty), mode: "set" }),
+      });
+      setCart(c);
+      setPending(null);
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusyCart(false);
+    }
+  }
+
+  async function onPreviewClick() {
+    setError(""); setBusyCart(true);
+    try {
+      const id = await ensureConv();
+      const res = await apiFetch<{ pending_preview: PendingPreview }>("/api/chat/preview", {
+        method: "POST",
+        body: JSON.stringify({ conversation_id: id }),
+      });
+      setPending(res.pending_preview);
+      await refreshCart();
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusyCart(false);
+    }
+  }
+
+  async function onConfirmClick() {
+    if (!pending || !convId) return;
+    setError(""); setBusyCart(true);
+    try {
+      const payload: Record<string, unknown> = {
+        conversation_id: convId,
+        confirmation_id: pending.confirmation_id,
+      };
+      if (pending.needs_high_value_ack && pending.high_value_acked_once) {
+        payload.acknowledged_total = pending.total;
+      }
+      const res = await apiFetch<{
+        order: OrderState | null;
+        pendingPreview: PendingPreview | null;
+        cart: CartState;
+        text: string;
+        toolCalls: TraceEntry[];
+      }>("/api/chat/confirm", { method: "POST", body: JSON.stringify(payload) });
+      setPending(res.pendingPreview);
+      setCart(res.cart);
+      if (res.order) setOrder(res.order);
+      setMessages((prev) => [...prev, { role: "assistant", content: res.text, trace: res.toolCalls }]);
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusyCart(false);
+    }
+  }
+
+  async function onTrackOrder() {
+    if (!order) return;
+    setError("");
+    try {
+      setOrder(await apiFetch<OrderState>(`/api/orders/${order.order_id}`));
+    } catch (err) {
+      setError(formatError(err));
+    }
+  }
+
+  async function onCancelOrder() {
+    if (!order) return;
+    setError("");
+    try {
+      setOrder(await apiFetch<OrderState>(`/api/orders/${order.order_id}/cancel`, { method: "POST", body: "{}" }));
+    } catch (err) {
+      setError(formatError(err));
+    }
   }
 
   async function onSend(e: React.FormEvent) {
@@ -58,9 +224,16 @@ export default function ChatPage() {
 
     const trace: TraceEntry[] = [];
     setMessages((prev) => [...prev, { role: "user", content: text }, { role: "assistant", content: "", trace: [] }]);
-
     const updateLast = (fn: (m: ChatMsg) => ChatMsg) =>
       setMessages((prev) => prev.map((m, i) => (i === prev.length - 1 ? fn(m) : m)));
+    const dropEmptyLast = () =>
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.role === "assistant" && !last.content && (!last.trace || last.trace.length === 0)) {
+          return prev.slice(0, -1);
+        }
+        return prev;
+      });
 
     try {
       const res = await fetch("/api/chat", {
@@ -89,6 +262,8 @@ export default function ChatPage() {
           const ev = JSON.parse(line.slice(6));
           if (ev.type === "conversation") {
             setConvId(ev.id);
+          } else if (ev.type === "constraints") {
+            setConstraints(ev.constraints ?? {});
           } else if (ev.type === "tool_call") {
             trace.push({ name: ev.name, args: ev.args });
             updateLast((m) => ({ ...m, trace: [...trace] }));
@@ -99,15 +274,24 @@ export default function ChatPage() {
             updateLast((m) => ({ ...m, trace: [...trace] }));
           } else if (ev.type === "text") {
             updateLast((m) => ({ ...m, content: m.content + ev.delta }));
+          } else if (ev.type === "preview") {
+            setPending(ev.preview ?? null);
+          } else if (ev.type === "cart") {
+            setCart(ev.cart);
+          } else if (ev.type === "order") {
+            setOrder(ev.order);
           } else if (ev.type === "error") {
             setError(ev.message);
+            dropEmptyLast();
+          } else if (ev.type === "done") {
+            dropEmptyLast();
           }
         }
       }
       await refreshConvs();
     } catch (err) {
       setError(formatError(err));
-      updateLast((m) => (m.content ? m : { ...m, content: "Unable to complete request." }));
+      dropEmptyLast();
     } finally {
       setStreaming(false);
     }
@@ -115,8 +299,10 @@ export default function ChatPage() {
 
   if (loading) return <main className="container"><p className="muted">Loading...</p></main>;
 
+  const hasLimits = constraints.max_total != null || (constraints.exclude_allergens?.length ?? 0) > 0;
+
   return (
-    <main className="container" style={{ maxWidth: 1120 }}>
+    <main className="container" style={{ maxWidth: 1260 }}>
       <div className="chat-layout">
         <aside className="sidebar">
           <button onClick={onNewChat} disabled={streaming}>New chat</button>
@@ -127,12 +313,20 @@ export default function ChatPage() {
             </button>
           ))}
         </aside>
+
         <section className="chat-main">
+          {hasLimits && (
+            <div className="constraints-bar">
+              <span className="muted">Active limits:</span>
+              {constraints.max_total != null && <span className="limit-pill">Max ₹{constraints.max_total}</span>}
+              {(constraints.exclude_allergens ?? []).map((a) => <span key={a} className="excl-pill">No {a}</span>)}
+            </div>
+          )}
           <div className="messages">
-            {messages.length === 0 && <p className="muted">Ask Twiggy Genie what you feel like eating (e.g. "spicy veg under ₹300, no peanuts").</p>}
+            {messages.length === 0 && <p className="muted">Tell Twiggy Genie what you want (e.g. &ldquo;spicy veg under ₹300, no peanuts&rdquo;).</p>}
             {messages.map((m, i) => (
               <div key={m.id ?? i} className={`msg ${m.role}`}>
-                <div>{m.content || (streaming && i === messages.length - 1 ? "..." : "")}</div>
+                <div>{m.content ? (m.role === "assistant" ? renderSafeText(m.content) : m.content) : (streaming && i === messages.length - 1 ? "..." : "")}</div>
                 {m.trace && m.trace.length > 0 && (
                   <details className="trace" open={streaming && i === messages.length - 1}>
                     <summary>Tools ({m.trace.length})</summary>
@@ -154,6 +348,80 @@ export default function ChatPage() {
             <button type="submit" disabled={streaming || !input.trim()}>{streaming ? "Sending..." : "Send"}</button>
           </form>
         </section>
+
+        <aside className="cart-panel">
+          <h2 style={{ margin: 0 }}>Cart</h2>
+          {cart.items.length === 0 ? (
+            <p className="muted">Your cart is empty.</p>
+          ) : (
+            <>
+              <div>
+                {cart.items.map((item) => (
+                  <div key={item.dish_id} className="cart-item">
+                    <div>
+                      <div>{item.name}</div>
+                      <div className="muted">₹{item.price} × {item.qty} = ₹{item.line_total}</div>
+                    </div>
+                    <div className="row" style={{ gap: 4 }}>
+                      <button className="qty-btn" disabled={busyCart || streaming} onClick={() => onChangeQty(item.dish_id, item.qty - 1)}>−</button>
+                      <button className="qty-btn" disabled={busyCart || streaming} onClick={() => onChangeQty(item.dish_id, item.qty + 1)}>+</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="row" style={{ justifyContent: "space-between", fontWeight: 600 }}>
+                <span>Total</span>
+                <span>₹{cart.total}</span>
+              </div>
+              {cart.over_budget && <div className="error" style={{ margin: 0 }}>Over your default profile budget.</div>}
+              <button className="secondary" disabled={busyCart || streaming} onClick={onPreviewClick}>Preview order</button>
+            </>
+          )}
+
+          {pending && (
+            <div className="preview-card">
+              <strong>Order preview</strong>
+              {pending.preview.items.map((it) => (
+                <div key={it.dish_id} className="row" style={{ justifyContent: "space-between" }}>
+                  <span>{it.qty}× {it.name}</span>
+                  <span>₹{it.line_total}</span>
+                </div>
+              ))}
+              <div className="row" style={{ justifyContent: "space-between", fontWeight: 600, borderTop: "1px solid #99f6e4", paddingTop: 4 }}>
+                <span>Total</span>
+                <span>₹{pending.preview.total}</span>
+              </div>
+              <div className="muted">ETA: ~{pending.preview.eta_minutes} min</div>
+              {(pending.preview.exclude_allergens?.length ?? 0) > 0 && (
+                <div className="muted">Excluded: {pending.preview.exclude_allergens!.join(", ")}</div>
+              )}
+              {pending.needs_high_value_ack && pending.high_value_acked_once && (
+                <div className="error" style={{ margin: 0 }}>
+                  Above ₹2,000. Confirm ₹{pending.total} again to place.
+                </div>
+              )}
+              <button disabled={busyCart || streaming} onClick={onConfirmClick}>
+                {pending.needs_high_value_ack && pending.high_value_acked_once
+                  ? `Confirm ₹${pending.total} again`
+                  : `Confirm ₹${pending.total}`}
+              </button>
+            </div>
+          )}
+
+          {order && (
+            <div className="order-card">
+              <strong>Order #{order.order_id.slice(0, 8)}</strong>
+              <div>Status: <strong>{order.status}</strong></div>
+              <div>Total: ₹{order.total}</div>
+              <div className="row">
+                <button className="secondary" onClick={onTrackOrder}>Refresh</button>
+                {["PLACED", "ACCEPTED"].includes(order.status) && (
+                  <button className="danger" onClick={onCancelOrder}>Cancel</button>
+                )}
+              </div>
+            </div>
+          )}
+        </aside>
       </div>
     </main>
   );

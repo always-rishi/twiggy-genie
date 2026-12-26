@@ -5,7 +5,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { init } from "./db.js";
 import { createMcpServer } from "./mcp.js";
-import { createConversation, getConversation, listConversations, runGenieTurn } from "./agent.js";
+import { clearPendingPreview, confirmPreview, createConversation, getConversation, listConversations, previewForConversation, runGenieTurn } from "./agent.js";
 import * as s from "./service.js";
 
 const n = z.number(), str = z.string();
@@ -216,8 +216,11 @@ app.get("/api/cart", requireSession, async (req, res) => {
 app.post("/api/cart/items", requireSession, requireCsrf, async (req, res) => {
   const p = cartItemSchema.safeParse(req.body);
   if (!p.success) return void res.status(400).json({ error: p.error.issues });
-  try { res.json(await s.addToCart((req as any).sessionUser, p.data.dish_id, p.data.quantity, p.data.mode, p.data.exclude_allergens)); }
-  catch (e) { sendErr(res, e); }
+  try {
+    const out = await s.addToCart((req as any).sessionUser, p.data.dish_id, p.data.quantity, p.data.mode, p.data.exclude_allergens);
+    await clearPendingPreview((req as any).sessionUser.id);
+    res.json(out);
+  } catch (e) { sendErr(res, e); }
 });
 app.post("/api/orders/preview", requireSession, requireCsrf, async (req, res) => {
   const p = previewSchema.safeParse(req.body ?? {});
@@ -241,6 +244,12 @@ app.post("/api/orders/:id/cancel", requireSession, requireCsrf, async (req, res)
 });
 
 const chatSchema = z.object({ conversation_id: str.min(1).optional(), message: str.trim().min(1).max(2000) });
+const chatPreviewSchema = z.object({ conversation_id: str.min(1) });
+const chatConfirmSchema = z.object({
+  conversation_id: str.min(1),
+  confirmation_id: str.min(1),
+  acknowledged_total: n.finite().optional(),
+});
 app.get("/api/conversations", requireSession, async (req, res) => {
   res.json({ conversations: await listConversations((req as any).sessionUser.id) });
 });
@@ -250,6 +259,25 @@ app.post("/api/conversations", requireSession, requireCsrf, async (req, res) => 
 app.get("/api/conversations/:id", requireSession, async (req, res) => {
   try { res.json(await getConversation((req as any).sessionUser.id, req.params.id)); }
   catch (e) { sendErr(res, e); }
+});
+app.post("/api/chat/preview", requireSession, requireCsrf, async (req, res) => {
+  const p = chatPreviewSchema.safeParse(req.body);
+  if (!p.success) return void res.status(400).json({ error: p.error.issues });
+  try { res.json({ pending_preview: await previewForConversation((req as any).sessionUser, p.data.conversation_id) }); }
+  catch (e) { sendErr(res, e); }
+});
+app.post("/api/chat/confirm", requireSession, requireCsrf, async (req, res) => {
+  const p = chatConfirmSchema.safeParse(req.body);
+  if (!p.success) return void res.status(400).json({ error: p.error.issues });
+  try {
+    const out = await confirmPreview({
+      user: (req as any).sessionUser,
+      conversationId: p.data.conversation_id,
+      confirmationId: p.data.confirmation_id,
+      acknowledgedTotal: p.data.acknowledged_total,
+    });
+    res.json(out);
+  } catch (e) { sendErr(res, e); }
 });
 app.post("/api/chat", requireSession, requireCsrf, rateLimitChat, async (req, res) => {
   const p = chatSchema.safeParse(req.body);
