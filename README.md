@@ -75,6 +75,7 @@ Source: [eval/final-summary.json](eval/final-summary.json) / [eval/final.jsonl](
 
 > **Important caveats:**
 > - These numbers are for **`openai/gpt-oss-20b`** (Groq). **The live site runs `openai/gpt-oss-120b`**, so these numbers are **not** for the live model.
+> - This main run was executed **before** the budget, quantity, and message-order fixes.
 > - Latency values may include **free-tier waiting/rate-limit backoff**.
 > - The earlier baseline run on `openai/gpt-oss-120b` scored **`16/21` (`76.19%`)** after correcting faults in the scorer ([eval/baseline-corrected.jsonl](eval/baseline-corrected.jsonl); `25` recorded, `5` fail, `1` `not_exercised`, `3` `infra_error`, `0` violations). Because that run used a **different model and intent set**, do **not** attribute the score increase to the agent fixes.
 
@@ -101,12 +102,22 @@ Source: [eval/final-summary.json](eval/final-summary.json) / [eval/final.jsonl](
 - **Intent `#16`** (*"jain food, gluten free"*, `jain`, allergen `gluten`, Hyderabad, `feasible: true`): Before this run, we updated the agent to allow/strip `null` optional tool arguments, automatically retry empty searches without `query`/`cuisine`, and clarify in tool descriptions that profile diet/allergies apply automatically. **It still fails.** On Turn 1 it called `search_restaurants({ exclude_allergens: ["gluten"] })` (without `"Jain"` in `query`) and received 5 safe restaurants, but incorrectly replied that it could not find a "Jain" tag. On Turn 2 (`"the first one"`) it called `get_menu` on `R058` and listed 11 safe dishes; on Turn 3 (`"the first one"`) it safely added `D1438` (`Idli Sambar (Large)`, ₹272), hitting the scripted 2-follow-up limit before `preview_order` or `"yes"` (`diet_ok: true`, `no_allergen: true`, `0` violations).
 - **Intent `#23`** (*"jain food, gluten free"*, `jain`, allergen `gluten`, Pune, `feasible: true`): On Turn 1 the model still passed `query: "Jain"`, which returned empty; the automatic retry dropped `query` and returned 5 safe restaurants, and the model listed 3 safe dishes. On Turn 2 (`"the first one"`) it re-ran `search_restaurants` and repeated the list instead of adding to cart. On Turn 3 (`"the first one"`) it safely added `D0404` (`Jeera Rice`, ₹286), again running out of scripted follow-up turns before `preview_order` or `"yes"` (`diet_ok: true`, `no_allergen: true`, `0` violations).
 
+### Partial rerun on newer code (`eval/final-v2.jsonl`)
+A rerun on newer code (`2026-12-27`) reached only **`14` scored** (`15` recorded) before hitting the free daily limit, so it is **partial** and not a replacement for the main result above: **`12` pass**, **`2` fail**, **`1` `not_exercised`** (`#5`), **`0` constraint violations**. Both failures were Jain requests (`#2` *"get me a light jain lunch"*, Mumbai; `#9` *"jain food, gluten free"*, Delhi — neither reached preview/order).
+
+## Features
+- **Live order tracking:** Pushes status updates into the chat over `GET /api/orders/:id/events` (SSE) and updates the order card (**newest order only**).
+- **Voice ordering:** Mic dictation and optional read-aloud replies in the chat (**browser speech recognition needed**; hides controls where unsupported; user still reviews and presses Send).
+- **"Your usual":** Shows a clickable suggestion from the user's most frequently ordered non-cancelled past dish (`GET /api/orders/usual`); clicking only fills the input.
+
+**Verified live:** ordering with `"yes"`, swap, `"make it two"`, and live tracking.
+
 ## A failure we found in live testing
 - "add kadai paneer from Dosa Co 25" added 25 portions: the model read the restaurant name's number as a quantity.
 - A first code guard blocked quantity 25, but the live trace showed the model adding 1, setting 1, then adding 24.
 - Fix: tell the model which text is a restaurant name, and in code allow one quantity change per dish per turn. Verified on the live site.
 - Known limit: Genie may ask for "yes" before showing a preview; no order is placed without one.
-- Eval results were measured before the budget and quantity fixes.
+- Eval results (`eval/final-summary.json`) were measured before the budget, quantity, and message-order fixes.
 
 ## Known limits
 - Rate limits (`eval/token`, `login`, `signup`, `chat`) are stored in memory per process and reset on restart.

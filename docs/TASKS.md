@@ -46,7 +46,9 @@
 ## 7. Ship
 - [x] Deploy web, API/MCP and Neon
 - [x] README, update ARCHITECTURE.md, public repo
+- [x] Verified live: ordering with `"yes"`, swap, `"make it two"`, live tracking
 ## 8. Extras
-- [ ] "Your usual" (G2)
-- [ ] Live tracking (G3)
-- [ ] Hinglish, voice
+- [x] "Your usual" (G2)
+- [x] Live tracking (G3, newest order only)
+- [x] Voice (browser speech recognition needed)
+- [ ] Hinglish

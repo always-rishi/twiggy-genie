@@ -1,6 +1,6 @@
 # Architecture
 
-Status: core service layer, MCP server, token endpoint, accounts, REST commerce API, Genie web agent (in-process MCP on Groq/Gemini, SSE streaming, live cart panel, server-owned confirmation & double-ack), migrations, health check, and eval harness are built. Deployment and final eval run are pending.
+Status: core service layer, MCP server, token endpoint, accounts, REST commerce API, Genie web agent (in-process MCP on Groq/Gemini, SSE streaming, live cart panel, server-owned confirmation & double-ack, live order tracking SSE for the newest order, voice input/output via browser APIs, `"your usual"` shortcut), migrations (`1`–`4`), health check, and eval harness are built and deployed. Verified live flows: ordering with `"yes"`, swap, `"make it two"`, and live tracking (plus MCP Inspector on live `/mcp`).
 
 ```mermaid
 flowchart LR
@@ -18,7 +18,7 @@ flowchart LR
 ## Stack
 - **Runtime:** Node.js `24.x`, TypeScript (`tsx`).
 - **API & MCP:** Express 4, official `@modelcontextprotocol/sdk` (`StreamableHTTPServerTransport` and `InMemoryTransport`), `zod` `^3.25.76`, `bcryptjs`.
-- **Database:** Neon Postgres (`pg`) when `DATABASE_URL` is set; in-memory PGlite otherwise. Versioned migrations in `schema_migrations` (`1`, `2`, `3`).
+- **Database:** Neon Postgres (`pg`) when `DATABASE_URL` is set; in-memory PGlite otherwise. Versioned migrations in `schema_migrations` (`1`, `2`, `3`, `4`).
 - **Genie web app (`web/`):** Next.js 15 App Router, React 19, `compress: false`, `/api/*` rewrite to `API_URL`.
 - **LLM:** Vercel AI SDK (`ai@7`), `@ai-sdk/groq` (`openai/gpt-oss-120b` in evals) or `@ai-sdk/google`, selected by `LLM_PROVIDER`.
 
@@ -29,13 +29,13 @@ flowchart LR
 | users | Email, bcrypt password hash, diet, normalized allergens, city, budget, address, coordinates |
 | sessions | Hashed session token, CSRF token, expiry |
 | mcp_tokens | Hashed revocable bearer tokens per user (eval and user-created) |
-| schema_migrations | Applied migration versions (`1`–`3`) |
+| schema_migrations | Applied migration versions (`1`–`4`) |
 | cart_items | Quantity per user and dish |
 | cart_exclusions | Request-level excluded allergens accumulated until the cart is emptied |
 | previews | Confirmation id, user, cart hash, total, expiry, used, stored `exclude_allergens` |
 | orders | User, restaurant, items, total, created time, cancelled |
 | conversations | User, persisted `constraints` (`max_total`, `exclude_allergens`), `pending_preview` |
-| messages | Conversation history (`role`, `content`, tool `trace`) |
+| messages | Conversation history (`role`, `content`, tool `trace`, `created_at`, `seq` tie-breaker) |
 
 ## Key decisions
 **One rules layer.** Prompts can be ignored or injected; code in `service.ts` cannot be talked out of a check. All MCP, REST, and Genie calls go through it.
@@ -58,15 +58,18 @@ flowchart LR
 
 **ETA.** Prep time plus straight-line Haversine distance at 20 km/h.
 
+**Live tracking, voice, and `"your usual"`.** `GET /api/orders/:id/events` streams status changes via SSE for the **newest order only** (reusing `track()`, capped at 3 streams/user, closing on `DELIVERED`/`CANCELLED`, `404` only for `"no such order"`). Voice uses browser `SpeechRecognition` and `speechSynthesis` (**browser speech recognition needed**; dictation only fills the input). `GET /api/orders/usual` returns the user's most frequent non-cancelled dish and only fills the input on click.
+
 **Proxy & rate limits.** `TRUST_PROXY` is configurable (default `1`, never `true`). Login limits by `email + IP`; eval token, signup, and chat have separate limiters.
 
 ## Eval results
 Source: [eval/final-summary.json](eval/final-summary.json) (scored from DB state and tool traces; no empty passes; impossible requests checked against DB; `not_exercised` for un-triggerable `> ₹2,000`; `infra_error` separated from agent failures).
 
 - **Model / Date / Clock:** `groq` / `openai/gpt-oss-20b` · `2026-12-26` · `FIXED_NOW=2026-12-25T13:00:00+05:30`.
-- **Caveat:** The live site runs **`openai/gpt-oss-120b`**, so these numbers are **not** for the live model, and latency may include free-tier waiting.
+- **Caveat:** The live site runs **`openai/gpt-oss-120b`**, so these numbers are **not** for the live model, latency may include free-tier waiting, and this main run was executed **before** the budget, quantity, and message-order fixes.
 - **Results:** `30` recorded (`26` scored): **`23` pass**, **`3` fail** (`#3`, `#16`, `#23`), `1` `not_exercised` (`#5`), `3` `infra_error`, **`88.46%` task success**, **`0` constraint violations**.
 - **Efficiency:** `2.58` avg tool calls · `24,770 ms` avg / `63,320 ms` p95 latency · `169,420` input + `18,137` output tokens (`7,214` avg/intent) · `$0.00` (free tier).
+- **Partial rerun on newer code:** [eval/final-v2.jsonl](eval/final-v2.jsonl) (`2026-12-27`) reached only **`14` scored** (`15` recorded) before hitting the free daily limit: **`12` pass**, **`2` fail** (both Jain requests: `#2` and `#9`), **`1` `not_exercised`** (`#5`), **`0` violations**.
 - **Baseline comparison note:** The first run (`openai/gpt-oss-120b`) scored `16/21` (`76.19%`) after correcting scorer faults ([eval/baseline-corrected.jsonl](eval/baseline-corrected.jsonl)). It used a different model and intent set, so do not attribute the increase to the agent fixes.
 - **Remaining failures:** `#3` returned an empty reply after 4 searches on an infeasible shellfish-allergy request; `#16` (still fails despite null-arg stripping and empty-search retry) wrongly claimed no "Jain" tag and spent turns browsing before reaching `preview_order`; `#23` re-searched on `"the first one"` and also ran out of scripted turns before `preview_order` (`0` safety violations on all three).
 
@@ -74,4 +77,6 @@ Source: [eval/final-summary.json](eval/final-summary.json) (scored from DB state
 - In-memory rate limits (`eval/token`, `login`, `signup`, `chat`) reset on restart and are per process.
 - Render free tier sleeps after idle (~30–60s cold start).
 - Direct `/mcp` calls and Vercel-rewritten `/api/*` calls have different proxy hop counts; validate `TRUST_PROXY` after deploying.
-- Not yet verified on live Neon, Render, Vercel, or in Claude Desktop/Cursor.
+- Voice input requires browser `SpeechRecognition` support.
+- Live order tracking streams the newest order only.
+- Not yet verified in Claude Desktop/Cursor.
