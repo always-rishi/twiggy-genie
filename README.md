@@ -101,6 +101,13 @@ Source: [eval/final-summary.json](eval/final-summary.json) / [eval/final.jsonl](
 - **Intent `#16`** (*"jain food, gluten free"*, `jain`, allergen `gluten`, Hyderabad, `feasible: true`): Before this run, we updated the agent to allow/strip `null` optional tool arguments, automatically retry empty searches without `query`/`cuisine`, and clarify in tool descriptions that profile diet/allergies apply automatically. **It still fails.** On Turn 1 it called `search_restaurants({ exclude_allergens: ["gluten"] })` (without `"Jain"` in `query`) and received 5 safe restaurants, but incorrectly replied that it could not find a "Jain" tag. On Turn 2 (`"the first one"`) it called `get_menu` on `R058` and listed 11 safe dishes; on Turn 3 (`"the first one"`) it safely added `D1438` (`Idli Sambar (Large)`, ₹272), hitting the scripted 2-follow-up limit before `preview_order` or `"yes"` (`diet_ok: true`, `no_allergen: true`, `0` violations).
 - **Intent `#23`** (*"jain food, gluten free"*, `jain`, allergen `gluten`, Pune, `feasible: true`): On Turn 1 the model still passed `query: "Jain"`, which returned empty; the automatic retry dropped `query` and returned 5 safe restaurants, and the model listed 3 safe dishes. On Turn 2 (`"the first one"`) it re-ran `search_restaurants` and repeated the list instead of adding to cart. On Turn 3 (`"the first one"`) it safely added `D0404` (`Jeera Rice`, ₹286), again running out of scripted follow-up turns before `preview_order` or `"yes"` (`diet_ok: true`, `no_allergen: true`, `0` violations).
 
+## A failure we found in live testing
+- "add kadai paneer from Dosa Co 25" added 25 portions: the model read the restaurant name's number as a quantity.
+- A first code guard blocked quantity 25, but the live trace showed the model adding 1, setting 1, then adding 24.
+- Fix: tell the model which text is a restaurant name, and in code allow one quantity change per dish per turn. Verified on the live site.
+- Known limit: Genie may ask for "yes" before showing a preview; no order is placed without one.
+- Eval results were measured before the budget and quantity fixes.
+
 ## Known limits
 - Rate limits (`eval/token`, `login`, `signup`, `chat`) are stored in memory per process and reset on restart.
 - Render free-tier web services sleep when idle (~30–60s cold start).
