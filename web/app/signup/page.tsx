@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ALLERGENS, CITIES, DIETS, apiFetch, formatError, setCsrfToken } from "@/lib/api";
+import BrandLogo from "../BrandLogo";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -40,6 +41,9 @@ export default function SignupPage() {
   return (
     <main className="container narrow">
       <div className="card">
+        <div style={{ marginBottom: 16 }}>
+          <BrandLogo size="md" />
+        </div>
         <h1>Create an account</h1>
         <form onSubmit={onSubmit}>
           <label htmlFor="email">Email</label>

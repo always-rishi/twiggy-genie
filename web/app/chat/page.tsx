@@ -734,7 +734,17 @@ export default function ChatPage() {
   const convMeta = buildConvMeta(convs);
 
   return (
-    <main className="container" style={{ maxWidth: 1260 }}>
+    <main className="container" style={{ maxWidth: 1260, marginTop: 16 }}>
+      <header className="chat-hero">
+        <div className="chat-hero-meta">
+          <span className="chat-hero-badge">AI Food Ordering · MCP</span>
+          <span className="chat-hero-tag">v1.0 · Light Food-Tech</span>
+        </div>
+        <h1 className="chat-hero-title">Twiggy Genie</h1>
+        <p className="chat-hero-desc">
+          Order food naturally from any MCP assistant or right here in chat — with diet, allergen, budget, and confirmation rules enforced in code.
+        </p>
+      </header>
       <div className="chat-layout">
         <aside className="sidebar">
           <button onClick={onNewChat} disabled={streaming}>New chat</button>

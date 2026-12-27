@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { apiFetch, formatError, setCsrfToken } from "@/lib/api";
+import BrandLogo from "../BrandLogo";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -30,7 +31,10 @@ export default function LoginPage() {
   return (
     <main className="container narrow">
       <div className="card">
-        <h1>Log in to Twiggy Genie</h1>
+        <div style={{ marginBottom: 16 }}>
+          <BrandLogo size="md" />
+        </div>
+        <h1>Log in to your account</h1>
         <form onSubmit={onSubmit}>
           <label htmlFor="email">Email</label>
           <input id="email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
