@@ -42,7 +42,104 @@ type OrderHistoryItem = OrderState & {
   items: Array<{ dish_id: string; name: string; qty: number }>;
 };
 type UsualDish = { dish_id: string; dish_name: string; restaurant_id: string; restaurant_name: string; order_count: number };
-type Conv = { id: string; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
+type Conv = { id: string; created_at?: number; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
+
+type DayTheme = { name: string; tagline: string };
+type TimeSlot = "morning" | "afternoon" | "evening" | "night";
+
+const DAY_THEMES: Record<string, Record<TimeSlot, DayTheme>> = {
+  Sun: {
+    morning: { name: "Brunch-day", tagline: "Waking up late calls for heavy plates." },
+    afternoon: { name: "Biryani-day", tagline: "The unofficial national ritual of Indian Sundays." },
+    evening: { name: "Sundae", tagline: "Sweet treats for a lazy afternoon." },
+    night: { name: "Biryani-day Night", tagline: "The unofficial national ritual of Indian Sundays." },
+  },
+  Mon: {
+    morning: { name: "Momo-nday", tagline: "Steaming hot relief for a slow start." },
+    afternoon: { name: "Naan-day", tagline: "Because cooking is a naan-starter today." },
+    evening: { name: "Munch-day", tagline: "Beat the blues with some crunch." },
+    night: { name: "Naan-day Night", tagline: "Because cooking is a naan-starter today." },
+  },
+  Tue: {
+    morning: { name: "Chews-day", tagline: "Choose what you chew!" },
+    afternoon: { name: "Thali Tuesday", tagline: "A little bit of everything to get through the week." },
+    evening: { name: "Taco Tuesday", tagline: "Classic, punchy, and always reliable." },
+    night: { name: "Taco Tuesday Night", tagline: "Classic, punchy, and always reliable." },
+  },
+  Wed: {
+    morning: { name: "Waffle-Wednesday", tagline: "Sweeten up your Hump Day." },
+    afternoon: { name: "Wok-Wednesday", tagline: "Midweek noodles and fried rice cravings." },
+    evening: { name: "Waffle-Wednesday", tagline: "Sweeten up your Hump Day." },
+    night: { name: "Wing-Wednesday", tagline: "Fly past the midweek slump." },
+  },
+  Thu: {
+    morning: { name: "Thirst-day", tagline: "Time for shakes, boba, or cold coffee." },
+    afternoon: { name: "Thali-day", tagline: "Too tired to cook? Let a full meal come to you." },
+    evening: { name: "Thirst-day", tagline: "Time for shakes, boba, or cold coffee." },
+    night: { name: "Tandoori Thursday", tagline: "Turning up the heat before the weekend." },
+  },
+  Fri: {
+    morning: { name: "Fry-day Morning", tagline: "Fries, pakoras, and crispy weekend vibes." },
+    afternoon: { name: "Fry-day", tagline: "Fries, pakoras, and crispy weekend vibes." },
+    evening: { name: "Fry-day Bites", tagline: "Fries, pakoras, and crispy weekend vibes." },
+    night: { name: "Pizza Fri-yay", tagline: "Because Friday = Party, and Party = Pizza." },
+  },
+  Sat: {
+    morning: { name: "Satur-yay", tagline: "Chai and samosa weather all day." },
+    afternoon: { name: "Samosa-day", tagline: "Chai and samosa weather all day." },
+    evening: { name: "Slurp-urday", tagline: "Ramen, noodles, and messy burgers." },
+    night: { name: "Sizzler Saturday", tagline: "Make your Saturday night sizzle." },
+  },
+};
+
+function getKolkataParts(ts: number) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(ts));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  const weekday = get("weekday");
+  const hour = Number(get("hour")) % 24;
+  const dateKey = `${get("year")}-${get("month")}-${get("day")}`;
+  const slot: TimeSlot =
+    hour >= 5 && hour < 12 ? "morning" :
+    hour >= 12 && hour < 16 ? "afternoon" :
+    hour >= 16 && hour < 19 ? "evening" : "night";
+  const label = new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(new Date(ts));
+  return { weekday, dateKey, slot, label };
+}
+
+function buildConvMeta(convs: Conv[]) {
+  const sorted = [...convs].sort((a, b) => Number(a.created_at ?? a.updated_at) - Number(b.created_at ?? b.updated_at));
+  const seen = new Map<string, number>();
+  const meta = new Map<string, { title: string; tagline: string; timeLabel: string }>();
+  for (const c of sorted) {
+    const ts = Number(c.created_at ?? c.updated_at);
+    const { weekday, dateKey, slot, label } = getKolkataParts(ts);
+    const theme = DAY_THEMES[weekday]?.[slot] ?? { name: "Foodie chat", tagline: "Tasty picks ready to order." };
+    const slotKey = `${dateKey}-${slot}`;
+    const count = (seen.get(slotKey) ?? 0) + 1;
+    seen.set(slotKey, count);
+    meta.set(c.id, {
+      title: count > 1 ? `${theme.name} #${count}` : theme.name,
+      tagline: theme.tagline,
+      timeLabel: label,
+    });
+  }
+  return meta;
+}
 
 const TERMINAL_ORDER_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
 type TimeSuggestions = { label: string; prompts: [string, string, string] };
@@ -634,18 +731,33 @@ export default function ChatPage() {
   if (loading) return <main className="container"><p className="muted">Loading...</p></main>;
 
   const hasLimits = constraints.max_total != null || (constraints.exclude_allergens?.length ?? 0) > 0;
+  const convMeta = buildConvMeta(convs);
 
   return (
     <main className="container" style={{ maxWidth: 1260 }}>
       <div className="chat-layout">
         <aside className="sidebar">
           <button onClick={onNewChat} disabled={streaming}>New chat</button>
-          {convs.map((c) => (
-            <button key={c.id} className={`conv-btn${convId === c.id ? " active" : ""}`} onClick={() => openConv(c.id)} disabled={streaming}>
-              Chat {c.id.slice(0, 8)}
-              <div className="muted" style={{ fontSize: 11 }}>{new Date(c.updated_at).toLocaleTimeString()}</div>
-            </button>
-          ))}
+          {convs.map((c) => {
+            const m = convMeta.get(c.id);
+            return (
+              <button
+                key={c.id}
+                className={`conv-btn${convId === c.id ? " active" : ""}`}
+                onClick={() => openConv(c.id)}
+                disabled={streaming}
+                title={m?.tagline}
+              >
+                <div style={{ fontWeight: 600 }}>{m?.title ?? `Chat ${c.id.slice(0, 8)}`}</div>
+                {m?.tagline && (
+                  <div className="muted" style={{ fontSize: 11, fontStyle: "italic", marginTop: 2 }}>{m.tagline}</div>
+                )}
+                <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                  {m?.timeLabel ?? new Date(c.updated_at).toLocaleTimeString()}
+                </div>
+              </button>
+            );
+          })}
         </aside>
 
         <section className="chat-main">
