@@ -75,7 +75,7 @@ Source: [eval/final-summary.json](eval/final-summary.json) / [eval/final.jsonl](
 
 > **Important caveats:**
 > - These numbers are for **`openai/gpt-oss-20b`** (Groq). **The live site runs `openai/gpt-oss-120b`**, so these numbers are **not** for the live model.
-> - This main run was executed **before** the budget, quantity, and message-order fixes.
+> - This main run was executed **before** the budget, quantity, message-order, and auto-preview fixes.
 > - Latency values may include **free-tier waiting/rate-limit backoff**.
 > - The earlier baseline run on `openai/gpt-oss-120b` scored **`16/21` (`76.19%`)** after correcting faults in the scorer ([eval/baseline-corrected.jsonl](eval/baseline-corrected.jsonl); `25` recorded, `5` fail, `1` `not_exercised`, `3` `infra_error`, `0` violations). Because that run used a **different model and intent set**, do **not** attribute the score increase to the agent fixes.
 
@@ -107,17 +107,19 @@ A rerun on newer code (`2026-12-27`) reached only **`14` scored** (`15` recorded
 
 ## Features
 - **Live order tracking:** Pushes status updates into the chat over `GET /api/orders/:id/events` (SSE) and updates the order card (**newest order only**).
-- **Voice ordering:** Mic dictation and optional read-aloud replies in the chat (**browser speech recognition needed**; hides controls where unsupported; user still reviews and presses Send).
+- **Voice ordering (bonus):** Mic dictation and optional read-aloud replies in the chat (**browser speech recognition needed**; hides controls where unsupported; user still reviews and presses Send).
+- **Time-of-day suggestions (bonus, IST):** Shows 3 example chips in an empty chat based on the current time in India (`Asia/Kolkata`: breakfast, lunch, snacks, dinner, or late night); clicking a chip only fills the input.
+- **Auto-preview before confirm:** If the model asks to confirm or place an order with a non-empty cart and no preview yet, Genie creates the preview itself via MCP (or shows the rejection reason instead of asking to confirm). `"preview it"` and `"show preview"` also run directly without relying on the model. Never places an order without a later `"yes"`.
 - **"Your usual":** Shows a clickable suggestion from the user's most frequently ordered non-cancelled past dish (`GET /api/orders/usual`); clicking only fills the input.
 
-**Verified live:** ordering with `"yes"`, swap, `"make it two"`, live tracking, "your usual" and voice input (mic).
+**Verified live:** ordering with `"yes"`, swap, `"make it two"`, live tracking, "your usual", voice input (mic), and a Jain gluten-free order (after the auto-preview fix).
 
 ## A failure we found in live testing
 - "add kadai paneer from Dosa Co 25" added 25 portions: the model read the restaurant name's number as a quantity.
 - A first code guard blocked quantity 25, but the live trace showed the model adding 1, setting 1, then adding 24.
 - Fix: tell the model which text is a restaurant name, and in code allow one quantity change per dish per turn. Verified on the live site.
-- Known limit: Genie may ask for "yes" before showing a preview; no order is placed without one.
-- Eval results (`eval/final-summary.json`) were measured before the budget, quantity, and message-order fixes.
+- Fixed: if the model asks to confirm or place an order without a preview, Genie now creates the preview itself via MCP (or shows the rejection reason instead of asking to confirm). Verified live on a Jain gluten-free order.
+- Eval results (`eval/final-summary.json`) were measured before the budget, quantity, message-order, and auto-preview fixes.
 
 ## Known limits
 - Rate limits (`eval/token`, `login`, `signup`, `chat`) are stored in memory per process and reset on restart.
