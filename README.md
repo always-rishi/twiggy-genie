@@ -110,7 +110,7 @@ A rerun on newer code (`2026-12-27`) reached only **`14` scored** (`15` recorded
 - **Voice ordering:** Mic dictation and optional read-aloud replies in the chat (**browser speech recognition needed**; hides controls where unsupported; user still reviews and presses Send).
 - **"Your usual":** Shows a clickable suggestion from the user's most frequently ordered non-cancelled past dish (`GET /api/orders/usual`); clicking only fills the input.
 
-**Verified live:** ordering with `"yes"`, swap, `"make it two"`, and live tracking.
+**Verified live:** ordering with `"yes"`, swap, `"make it two"`, live tracking, "your usual" and voice input (mic).
 
 ## A failure we found in live testing
 - "add kadai paneer from Dosa Co 25" added 25 portions: the model read the restaurant name's number as a quantity.
