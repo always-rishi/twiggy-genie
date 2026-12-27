@@ -791,3 +791,140 @@ test("messages preserve insertion order across multiple turns under a fixed cloc
   // Confirm all messages really had identical created_at under FIXED_NOW
   assert.equal(new Set(loaded.messages.map((m: any) => m.created_at)).size, 1);
 });
+
+test("server auto-previews when model asks to confirm with a non-empty cart, handles rejections, and bypasses model for 'preview it'/'show preview'", async () => {
+  const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+  const [dish] = await q(`select d.id, d.price from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' and d.price<=350 limit 1`);
+  assert.ok(dish);
+
+  // Unit checks for helpers
+  assert.equal(agent.isPreviewRequest("preview it"), true);
+  assert.equal(agent.isPreviewRequest("Show preview!"), true);
+  assert.equal(agent.isPreviewRequest("preview my order"), false);
+  assert.equal(agent.asksToConfirmOrder("Your cart now contains 1 x Idli Sambar (Regular) – ₹272. Would you like to confirm the order?"), true);
+  assert.equal(agent.asksToConfirmOrder("Would you like to add anything else or confirm the order?"), true);
+  assert.equal(agent.asksToConfirmOrder("Shall I place the order?"), true);
+  assert.equal(agent.asksToConfirmOrder("Reply yes to confirm."), true);
+  assert.equal(agent.asksToConfirmOrder("Reply “yes” to confirm the order."), true);
+  assert.equal(agent.asksToConfirmOrder("Reply **yes** to confirm."), true);
+  assert.equal(agent.asksToConfirmOrder("Please confirm if you’d like to place this order. (Reply “yes” to confirm.)"), true);
+  assert.equal(agent.asksToConfirmOrder("I can't confirm the order because it is closed."), false);
+  assert.equal(agent.asksToConfirmOrder("Order placed (#abc12345)."), false);
+  assert.equal(agent.asksToConfirmOrder("The total is ₹600, above your ₹500 default budget. Would you like to proceed?"), false);
+  assert.equal(agent.asksToConfirmOrder("Added Kadai Paneer. Would you like to proceed to preview the order?"), false);
+
+  // 1. Model adds dish and asks to confirm WITHOUT calling preview_order -> server previews via MCP, never places
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru", budget: 1000 });
+  const u = await s.authenticate(tok);
+  let step = 0;
+  const skipPreviewModel = new MockLanguageModelV4({
+    doStream: async () => {
+      step++;
+      if (step === 1) return toolStep("ap1", "add_to_cart", { dish_id: dish.id, quantity: 1, mode: "set" });
+      return textStep("Added to cart. Would you like to confirm the order?");
+    },
+  });
+  const ev1: agent.AgentEvent[] = [];
+  const r1 = await agent.runGenieTurn({ user: u, message: "add one dish", model: skipPreviewModel, onEvent: (e) => ev1.push(e) });
+  assert.equal(r1.order, null);
+  assert.ok(r1.preview?.confirmation_id);
+  assert.ok(r1.toolCalls.some((c) => c.name === "preview_order" && !c.isError));
+  assert.ok(!r1.toolCalls.some((c) => c.name === "place_order"));
+  assert.ok(ev1.some((e) => e.type === "preview" && e.preview?.confirmation_id === r1.preview.confirmation_id));
+  const conv1 = (await agent.getConversation(u.id, r1.conversationId)).conversation;
+  assert.equal(conv1.pending_preview?.confirmation_id, r1.preview.confirmation_id);
+
+  // Later "yes" places the order
+  const rYes = await agent.runGenieTurn({ user: u, conversationId: r1.conversationId, message: "yes" });
+  assert.equal(rYes.order?.status, "PLACED");
+
+  // 2. Direct "preview it" and "show preview" with non-empty cart do NOT call the model at all
+  await s.addToCart(u, dish.id, 1, "set");
+  const throwingModel = new MockLanguageModelV4({
+    doStream: async () => { throw new Error("model should not be called"); },
+  });
+  for (const phrase of ["preview it", "show preview"]) {
+    const rp = await agent.runGenieTurn({ user: u, conversationId: r1.conversationId, message: phrase, model: throwingModel });
+    assert.equal(rp.order, null);
+    assert.ok(rp.preview?.confirmation_id, phrase);
+    assert.equal(rp.toolCalls.length, 1);
+    assert.equal(rp.toolCalls[0].name, "preview_order");
+    assert.deepEqual(rp.usage, { inputTokens: 0, outputTokens: 0 });
+  }
+
+  // 3. Auto-preview rejection (budget) shows rejection reason instead of asking to confirm
+  const bTok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru", budget: dish.price - 1 });
+  const bu = await s.authenticate(bTok);
+  await s.addToCart(bu, dish.id, 1, "set");
+  const askConfirmBudget = new MockLanguageModelV4({
+    doStream: async () => textStep("Would you like to confirm the order?"),
+  });
+  const evB: agent.AgentEvent[] = [];
+  const rb = await agent.runGenieTurn({ user: bu, message: "let's order it", model: askConfirmBudget, onEvent: (e) => evB.push(e) });
+  assert.equal(rb.order, null);
+  assert.equal(rb.preview, null);
+  assert.match(rb.text, /Cannot confirm order:.*default budget/i);
+  assert.doesNotMatch(rb.text, /would you like to confirm/i);
+  assert.ok(evB.some((e) => e.type === "error" && /default budget/i.test(e.message)));
+  assert.equal((await agent.getConversation(bu.id, rb.conversationId)).conversation.pending_preview, null);
+
+  // Direct "preview it" when rejected by budget also returns the rejection reason without calling the model
+  const rbDirect = await agent.runGenieTurn({ user: bu, conversationId: rb.conversationId, message: "preview it", model: throwingModel });
+  assert.equal(rbDirect.preview, null);
+  assert.match(rbDirect.text, /Cannot confirm order:.*default budget/i);
+
+  // 4. Auto-preview rejection when restaurant closes shows closed reason instead of asking to confirm
+  const cTok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru", budget: 1000 });
+  const cu = await s.authenticate(cTok);
+  await s.addToCart(cu, dish.id, 1, "set");
+  process.env.FIXED_NOW = "2026-12-25T05:00:00+05:30"; // 05:00 IST — 10:00-23:00 restaurants closed
+  try {
+    const rc = await agent.runGenieTurn({ user: cu, message: "ready", model: askConfirmBudget });
+    assert.equal(rc.order, null);
+    assert.equal(rc.preview, null);
+    assert.match(rc.text, /Cannot confirm order:.*closed/i);
+    assert.doesNotMatch(rc.text, /would you like to confirm/i);
+  } finally {
+    process.env.FIXED_NOW = "2026-12-25T13:00:00+05:30";
+  }
+
+  // 5. Auto-preview rejection when allergen blocks cart item shows allergen reason
+  const [peanutDish] = await q(`select d.id from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' and 'peanut'=any(d.allergens) and d.price<=500 limit 1`);
+  assert.ok(peanutDish);
+  const aTok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru", budget: 1000 });
+  const au = await s.authenticate(aTok);
+  await s.addToCart(au, peanutDish.id, 1, "set");
+  await s.updateProfile(au, { allergens: ["peanut"] });
+  const ra = await agent.runGenieTurn({ user: au, message: "done", model: askConfirmBudget });
+  assert.equal(ra.order, null);
+  assert.equal(ra.preview, null);
+  assert.match(ra.text, /Cannot confirm order:.*peanut/i);
+  assert.doesNotMatch(ra.text, /would you like to confirm/i);
+
+  // 6. Model called preview_order, then modified cart, then asked to confirm -> auto-preview runs again for new cart
+  let s6 = 0;
+  const modAfterPrevModel = new MockLanguageModelV4({
+    doStream: async () => {
+      s6++;
+      if (s6 === 1) return toolStep("m1", "preview_order", {});
+      if (s6 === 2) return toolStep("m2", "add_to_cart", { dish_id: dish.id, quantity: 2, mode: "set" });
+      return textStep("Updated to 2. Would you like to confirm the order?");
+    },
+  });
+  await s.addToCart(u, dish.id, 1, "set");
+  const r6 = await agent.runGenieTurn({ user: u, message: "make it two", model: modAfterPrevModel });
+  assert.equal(r6.toolCalls.filter((c) => c.name === "preview_order").length, 2);
+  assert.equal(r6.preview?.total, dish.price * 2);
+  assert.equal(r6.order, null);
+
+  // 7. "preview it" with an empty cart still falls through to the model
+  const emptyTok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const eu = await s.authenticate(emptyTok);
+  let called = false;
+  const emptyModel = new MockLanguageModelV4({
+    doStream: async () => { called = true; return textStep("Your cart is empty."); },
+  });
+  const rEmpty = await agent.runGenieTurn({ user: eu, message: "preview it", model: emptyModel });
+  assert.equal(called, true);
+  assert.equal(rEmpty.preview, null);
+});

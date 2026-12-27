@@ -98,6 +98,63 @@ export function isClearYes(text: string): boolean {
   return CLEAR_YES_SET.has(norm);
 }
 
+const PREVIEW_REQUEST_SET = new Set([
+  "preview", "preview it", "show preview", "show the preview", "show my preview", "show order preview",
+]);
+export function isPreviewRequest(text: string): boolean {
+  const norm = text.trim().toLowerCase().replace(/[.!]+$/g, "").replace(/\s+/g, " ").trim();
+  return PREVIEW_REQUEST_SET.has(norm);
+}
+
+export function asksToConfirmOrder(text: string): boolean {
+  const norm = text
+    .trim()
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[*_`]+/g, "")
+    .replace(/\s+/g, " ");
+  if (!norm) return false;
+  if (/\b(?:can'?t|cannot|couldn'?t|could not|unable to|won'?t)\s+(?:confirm|place)\b/i.test(norm)) return false;
+  if (/\border\s+(?:is\s+|has\s+been\s+)?placed\b/i.test(norm)) return false;
+  return (
+    /\b(?:would|do)\s+you\s+(?:like|want)(?:\s+me)?\s+to\b[^.?!]*\b(?:confirm|place\s+(?:the|your|this)\s+order|place\s+it)\b/i.test(norm) ||
+    /\b(?:shall|should|can|may)\s+i\s+(?:confirm|place)\s+(?:the|your|this)\s+order\b|\b(?:shall|should|can|may)\s+i\s+place\s+it\b/i.test(norm) ||
+    /\b(?:reply|type|say)\s+['"]?yes['"]?\s+to\s+(?:confirm|place)\b/i.test(norm) ||
+    /\bready\s+to\s+(?:confirm|place)\b/i.test(norm) ||
+    /\bconfirm\s+(?:the|your|this)\s+order\s*\?/i.test(norm) ||
+    /\bplace\s+(?:the|your|this)\s+order\s*\?/i.test(norm)
+  );
+}
+
+function formatServerPreviewText(value: any): string {
+  const base = `Order preview ready. Total: ₹${value.total}. ETA: ~${value.eta_minutes} min.`;
+  if (value.needs_high_value_ack) {
+    return `${base} Above ₹${s.HIGH_VALUE}, so two confirmations are required. Reply "yes" or click Confirm to begin.`;
+  }
+  return `${base} Reply "yes" or click Confirm to place it.`;
+}
+
+function formatPreviewRejectionText(value: any): string {
+  const reason = typeof value === "string" && value.trim() ? value.trim() : "Could not preview order.";
+  return `Cannot confirm order: ${reason}`;
+}
+
+async function callServerPreview(
+  mcp: { client: Client },
+  constraints: ConversationConstraints,
+  emit: (e: AgentEvent) => void,
+  trace: TraceEntry[]
+): Promise<{ value: any; isError: boolean }> {
+  const args = applyConstraints("preview_order", {}, constraints);
+  emit({ type: "tool_call", name: "preview_order", args });
+  const res = await mcp.client.callTool({ name: "preview_order", arguments: args });
+  const { value, isError } = parseToolResult(res);
+  trace.push({ name: "preview_order", args, result: value, isError });
+  emit({ type: "tool_result", name: "preview_order", result: value, isError });
+  return { value, isError };
+}
+
 const VAGUE_WORDS = new Set([
   "i", "im", "i'm", "me", "my", "we", "us", "you", "your", "it", "this", "that", "some", "something", "anything",
   "everything", "whatever", "want", "wanna", "need", "would", "like", "love", "feel", "feeling", "craving", "fancy",
@@ -591,6 +648,57 @@ export async function runGenieTurn(opts: {
     };
   }
 
+  // Server-owned preview shortcut: "preview it" / "show preview" with a non-empty cart runs directly via MCP.
+  if (isPreviewRequest(opts.message)) {
+    const constraints = extractConstraints(opts.message, (conv.constraints ?? {}) as ConversationConstraints);
+    const mcp = await openInProcessMcp(freshUser);
+    const trace: TraceEntry[] = [];
+    try {
+      const latestCart = parseToolResult(await mcp.client.callTool({ name: "view_cart", arguments: {} })).value;
+      if (Array.isArray(latestCart?.items) && latestCart.items.length > 0) {
+        await q("update conversations set constraints=$1, pending_preview=null, updated_at=$2 where id=$3 and user_id=$4",
+          [JSON.stringify(constraints), now(), conv.id, freshUser.id]);
+        emit({ type: "constraints", constraints });
+        emit({ type: "preview", preview: null });
+        emit({ type: "cart", cart: latestCart });
+        await q("insert into messages(id, conversation_id, role, content, trace, created_at) values($1,$2,'user',$3,null,$4)",
+          [randomUUID(), conv.id, opts.message, now()]);
+
+        const { value, isError } = await callServerPreview(mcp, constraints, emit, trace);
+        const pendingPreview: PendingPreview | null = !isError
+          ? {
+              confirmation_id: value.confirmation_id,
+              total: value.total,
+              needs_high_value_ack: Boolean(value.needs_high_value_ack),
+              high_value_acked_once: false,
+              preview: value,
+            }
+          : null;
+        const replyText = isError ? formatPreviewRejectionText(value) : formatServerPreviewText(value);
+        await q("update conversations set pending_preview=$1, updated_at=$2 where id=$3 and user_id=$4",
+          [pendingPreview ? JSON.stringify(pendingPreview) : null, now(), conv.id, freshUser.id]);
+        emit({ type: "preview", preview: pendingPreview });
+        emit({ type: "text", delta: replyText });
+        await q("insert into messages(id, conversation_id, role, content, trace, created_at) values($1,$2,'assistant',$3,$4,$5)",
+          [randomUUID(), conv.id, replyText, JSON.stringify(trace), now()]);
+        emit({ type: "done" });
+        return {
+          conversationId: conv.id,
+          text: replyText,
+          toolCalls: trace,
+          preview: pendingPreview?.preview ?? null,
+          cart: latestCart,
+          order: null,
+          needsSecondAck: Boolean(pendingPreview?.needs_high_value_ack),
+          constraints,
+          usage: { inputTokens: 0, outputTokens: 0 },
+        };
+      }
+    } finally {
+      await mcp.close();
+    }
+  }
+
   const model = opts.model ?? getDefaultModel();
   const recentHistory = history.slice(-10);
   const restaurantNames = (await q<{ name: string }>("select name from restaurants")).map((r) => r.name);
@@ -756,6 +864,25 @@ export async function runGenieTurn(opts: {
 
     latestCart = parseToolResult(await mcp.client.callTool({ name: "view_cart", arguments: {} })).value;
     emit({ type: "cart", cart: latestCart });
+
+    // If the turn ended with a non-empty cart, no preview for the current cart, and asked to confirm/place, preview via MCP.
+    const hasCart = Array.isArray(latestCart?.items) && latestCart.items.length > 0;
+    const lastCartMutationIdx = trace.findLastIndex((t) => t.name === "add_to_cart" && !t.isError);
+    const lastPreviewAttemptIdx = trace.findLastIndex((t) => t.name === "preview_order");
+    const previewTriedForCurrentCart = lastPreviewAttemptIdx > lastCartMutationIdx;
+    if (hasCart && !lastPreview && !previewTriedForCurrentCart && asksToConfirmOrder(fullText)) {
+      const { value, isError } = await callServerPreview(mcp, constraints, emit, trace);
+      if (isError) {
+        const reasonText = formatPreviewRejectionText(value);
+        fullText = reasonText;
+        emit({ type: "error", message: reasonText });
+      } else {
+        lastPreview = value;
+        const note = `\n${formatServerPreviewText(value)}`;
+        fullText += note;
+        emit({ type: "text", delta: note });
+      }
+    }
   } finally {
     await mcp.close();
   }
