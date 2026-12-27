@@ -622,3 +622,78 @@ test("Genie hits default budget guard on preview_order and only overrides after 
   assert.equal(t2.preview?.total, total);
   assert.equal(t2.order, null);
 });
+
+test("add_to_cart blocks only unstated numbers from mentioned restaurant names and keeps other quantities", async () => {
+  const names = (await q<{ name: string }>("select name from restaurants")).map((r) => r.name);
+  assert.deepEqual([...agent.blockedNameQuantities(["add kadai paneer from Dosa co 25"], ["add kadai paneer from Dosa co 25"], names)], [25]);
+  assert.deepEqual([...agent.blockedNameQuantities(["25 samosas from Dosa Co 25"], ["25 samosas from Dosa Co 25"], names)], []);
+  assert.deepEqual([...agent.blockedNameQuantities(["add kadai paneer from Dosa co 25 under ₹25 in 25 mins"], ["add kadai paneer from Dosa co 25 under ₹25 in 25 mins"], names)], [25]);
+  assert.deepEqual([...agent.blockedNameQuantities(["for two from Dosa Express 2"], ["for two from Dosa Express 2"], names)], []);
+
+  const [dish] = await q(
+    "select d.id from dishes d join restaurants r on r.id=d.restaurant_id where r.name='Dosa Co 25' and d.name='Kadai Paneer' limit 1"
+  );
+  assert.ok(dish);
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+
+  const runWithQty = (conversationId: string, message: string, modelQty: number, mode: "add" | "set" = "add") => {
+    let step = 0;
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        step++;
+        if (step === 1) return toolStep(`q-${step}`, "add_to_cart", { dish_id: dish.id, quantity: modelQty, mode });
+        return textStep("Updated cart.");
+      },
+    });
+    return agent.runGenieTurn({ user: u, conversationId, message, model });
+  };
+
+  // Dosa Co 25 cases (same conversation: later turn remembers name from history)
+  const conv1 = await agent.createConversation(u.id);
+  const r1 = await runWithQty(conv1.id, "add kadai paneer from Dosa co 25", 25, "add");
+  assert.equal(r1.toolCalls[0].args.quantity, 1);
+  assert.equal(r1.cart.items[0].qty, 1);
+
+  // Later turn without repeating restaurant name, model still sends 25 -> forced to 1
+  const r1Later = await runWithQty(conv1.id, "add kadai paneer again", 25, "set");
+  assert.equal(r1Later.toolCalls[0].args.quantity, 1);
+  assert.equal(r1Later.cart.items[0].qty, 1);
+
+  // Explicit digit quantity alongside Dosa Co 25 -> keeps 2; wrong 25 -> forced to 1
+  const r2 = await runWithQty(conv1.id, "2 kadai paneer from Dosa Co 25", 2, "set");
+  assert.equal(r2.toolCalls[0].args.quantity, 2);
+  const r2Bad = await runWithQty(conv1.id, "2 kadai paneer from Dosa Co 25", 25, "set");
+  assert.equal(r2Bad.toolCalls[0].args.quantity, 1);
+
+  // Standalone real quantity 25 -> stays 25 even after Dosa Co 25 was in history
+  const r3 = await runWithQty(conv1.id, "25 samosas", 25, "set");
+  assert.equal(r3.toolCalls[0].args.quantity, 25);
+  assert.equal(r3.cart.items[0].qty, 25);
+
+  // Removal (quantity 0) is preserved
+  const r4 = await runWithQty(conv1.id, "remove kadai paneer from Dosa Co 25", 0, "set");
+  assert.equal(r4.toolCalls[0].args.quantity, 0);
+  assert.equal(r4.cart.items.length, 0);
+
+  // Case 1: "for two" then "the first one" keeps 2
+  const conv2 = await agent.createConversation(u.id);
+  const sayOnly = (conversationId: string, message: string) =>
+    agent.runGenieTurn({ user: u, conversationId, message, model: new MockLanguageModelV4({ doStream: async () => textStep("Sure.") }) });
+  await sayOnly(conv2.id, "something veg for two");
+  const cTwo = await runWithQty(conv2.id, "the first one", 2, "set");
+  assert.equal(cTwo.toolCalls[0].args.quantity, 2);
+  assert.equal(cTwo.cart.items[0].qty, 2);
+
+  // Case 2: quantity given in an earlier turn keeps 3
+  const conv3 = await agent.createConversation(u.id);
+  await sayOnly(conv3.id, "I want 3 plates of dinner");
+  const cPrev = await runWithQty(conv3.id, "add kadai paneer from Dosa Co 25", 3, "set");
+  assert.equal(cPrev.toolCalls[0].args.quantity, 3);
+  assert.equal(cPrev.cart.items[0].qty, 3);
+
+  // Case 3: "double it" keeps 2
+  const cDouble = await runWithQty(conv3.id, "double it", 2, "set");
+  assert.equal(cDouble.toolCalls[0].args.quantity, 2);
+  assert.equal(cDouble.cart.items[0].qty, 2);
+});

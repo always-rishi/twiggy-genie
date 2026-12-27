@@ -145,6 +145,57 @@ export function applyConstraints(toolName: string, rawArgs: Record<string, any>,
   return args;
 }
 
+const NUMBER_WORDS: Record<string, number> = {
+  two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17,
+  eighteen: 18, nineteen: 19, twenty: 20,
+};
+
+export function blockedNameQuantities(
+  userTexts: string[],
+  historyTexts: string[],
+  restaurantNames: string[]
+): Set<number> {
+  const nameRegexes = [...restaurantNames]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.trim().split(/\s+/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"))
+    .filter(Boolean)
+    .map((pat) => new RegExp(`(?<![a-z0-9])${pat}(?![a-z0-9])`, "gi"));
+
+  const blocked = new Set<number>();
+  for (const text of historyTexts) {
+    for (const re of nameRegexes) {
+      for (const m of text.matchAll(re)) {
+        for (const n of m[0].matchAll(/\d+/g)) {
+          const val = Number(n[0]);
+          if (Number.isSafeInteger(val) && val >= 2) blocked.add(val);
+        }
+      }
+    }
+  }
+  if (!blocked.size) return blocked;
+
+  for (const text of userTexts) {
+    let cleaned = text;
+    for (const re of nameRegexes) cleaned = cleaned.replace(re, " ");
+    cleaned = cleaned
+      .replace(/(?:₹|rs\.?|inr)\s*\d+(?:,\d{3})*(?:\.\d+)?/gi, " ")
+      .replace(/\b(?:under|below|max(?:imum)?|limit(?:\s+of)?|at\s+most|within|budget(?:\s+of)?|less\s+than|up\s+to)\s+\d+(?:,\d{3})*(?:\.\d+)?\b/gi, " ")
+      .replace(/<=?\s*\d+(?:,\d{3})*(?:\.\d+)?/g, " ")
+      .replace(/\b\d+(?:\.\d+)?\s*(?:min|mins|minute|minutes|hr|hrs|hour|hours|star|stars|km|rupees?|rs\.?|inr|worth)\b/gi, " ")
+      .replace(/\b(?:spice(?:\s+level)?|level)\s+\d+\b/gi, " ");
+    for (const m of cleaned.matchAll(/(?<![a-z0-9])(?:x\s*(\d+)|(\d+)\s*x|(\d+))(?![a-z0-9])/gi)) {
+      blocked.delete(Number(m[1] ?? m[2] ?? m[3]));
+    }
+    for (const m of cleaned.matchAll(/\b([a-z]+)\b/gi)) {
+      const val = NUMBER_WORDS[m[1].toLowerCase()];
+      if (val) blocked.delete(val);
+    }
+  }
+  return blocked;
+}
+
 export function getDefaultModel(): LanguageModel {
   const provider = (process.env.LLM_PROVIDER?.trim().toLowerCase() || "gemini");
   if (provider === "groq") {
@@ -514,6 +565,13 @@ export async function runGenieTurn(opts: {
   }
 
   const model = opts.model ?? getDefaultModel();
+  const recentHistory = history.slice(-10);
+  const restaurantNames = (await q<{ name: string }>("select name from restaurants")).map((r) => r.name);
+  const blockedQuantities = blockedNameQuantities(
+    [...recentHistory.filter((m) => m.role === "user").map((m) => String(m.content)), opts.message],
+    [...recentHistory.map((m) => String(m.content)), opts.message],
+    restaurantNames
+  );
   const constraints = extractConstraints(opts.message, (conv.constraints ?? {}) as ConversationConstraints);
   await q("update conversations set constraints=$1, pending_preview=null, updated_at=$2 where id=$3 and user_id=$4",
     [JSON.stringify(constraints), now(), conv.id, freshUser.id]);
@@ -556,6 +614,9 @@ export async function runGenieTurn(opts: {
           execute: async (rawArgs: any) => {
             const cleaned = stripNulls(rawArgs && typeof rawArgs === "object" ? rawArgs : {});
             const injected = applyConstraints(t.name, cleaned, constraints);
+            if (t.name === "add_to_cart" && blockedQuantities.has(Number(injected.quantity))) {
+              injected.quantity = 1;
+            }
             emit({ type: "tool_call", name: t.name, args: injected });
             const res = await mcp.client.callTool({ name: t.name, arguments: injected });
             const { value, isError } = parseToolResult(res);
