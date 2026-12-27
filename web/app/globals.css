@@ -32,6 +32,20 @@ button.danger { background: #b91c1c; }
 .qty-btn { padding: 2px 8px; font-size: 12px; background: #f1f5f9; color: #1f2937; border: 1px solid #cbd5e1; }
 .preview-card { background: #f0fdfa; border: 1px solid #5eead4; border-radius: 8px; padding: 12px; font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
 .order-card { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
+.order-history { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+.order-history summary { cursor: pointer; font-weight: 600; color: #0f766e; }
+.order-history-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.history-item { background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+.history-dishes { margin: 2px 0; padding-left: 16px; font-size: 12px; color: #334155; }
+.status-pill { background: #e2e8f0; color: #334155; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; }
+.reorder-btn { padding: 4px 10px; font-size: 12px; }
+.store-menu-toggle { width: 100%; font-size: 13px; color: #0f766e; border-color: #99f6e4; background: #f0fdfa; }
+.add-dish-btn { padding: 4px 12px; font-size: 12px; flex-shrink: 0; }
+.msg-menu { max-width: 95%; width: 100%; white-space: normal; }
+.chat-menu-title { font-weight: 600; color: #0f766e; margin-bottom: 6px; }
+.chat-menu-list { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; padding-right: 4px; }
+.chat-menu-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; }
+.chat-menu-dish { font-size: 13px; font-weight: 500; }
 .conv-btn { width: 100%; text-align: left; background: #f8fafc; color: #1f2937; border: 1px solid #e2e8f0; font-size: 13px; padding: 8px; }
 .conv-btn.active { background: #ccfbf1; border-color: #0f766e; }
 .chat-main { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; }

@@ -5,10 +5,18 @@ import { useRouter } from "next/navigation";
 import { apiFetch, fetchMe, formatError, getCsrfToken } from "@/lib/api";
 
 type TraceEntry = { name: string; args: unknown; result?: unknown; isError?: boolean };
-type ChatMsg = { id?: string; role: "user" | "assistant"; content: string; trace?: TraceEntry[] };
+type ChatMsg = { id?: string; role: "user" | "assistant"; content: string; trace?: TraceEntry[]; menu?: StoreMenu };
 type Constraints = { max_total?: number; exclude_allergens?: string[] };
 type CartItem = { dish_id: string; name: string; qty: number; price: number; line_total: number };
-type CartState = { items: CartItem[]; total: number; over_budget: boolean };
+type CartState = {
+  items: CartItem[];
+  total: number;
+  over_budget: boolean;
+  restaurant_id?: string | null;
+  restaurant_name?: string | null;
+};
+type StoreDish = { dish_id: string; name: string; price: number; spice_level: number; veg_type: string; allergens: string[] };
+type StoreMenu = { restaurant_id: string; name: string; open: boolean; dishes: StoreDish[]; hidden_for_safety: number };
 type PreviewResult = {
   confirmation_id: string;
   items: CartItem[];
@@ -27,6 +35,12 @@ type PendingPreview = {
   preview: PreviewResult;
 };
 type OrderState = { order_id: string; status: string; total: number };
+type OrderHistoryItem = OrderState & {
+  restaurant_id: string;
+  restaurant_name: string;
+  created_at: number;
+  items: Array<{ dish_id: string; name: string; qty: number }>;
+};
 type UsualDish = { dish_id: string; dish_name: string; restaurant_id: string; restaurant_name: string; order_count: number };
 type Conv = { id: string; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
 
@@ -141,6 +155,9 @@ export default function ChatPage() {
   const [cart, setCart] = useState<CartState>({ items: [], total: 0, over_budget: false });
   const [pending, setPending] = useState<PendingPreview | null>(null);
   const [order, setOrder] = useState<OrderState | null>(null);
+  const [orders, setOrders] = useState<OrderHistoryItem[]>([]);
+  const [reorderingId, setReorderingId] = useState<string | null>(null);
+  const [loadingMenu, setLoadingMenu] = useState(false);
   const [usual, setUsual] = useState<UsualDish | null>(null);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -266,6 +283,9 @@ export default function ChatPage() {
         if (TERMINAL_ORDER_STATUSES.has(next.status)) {
           es.close();
           if (orderStreamRef.current === es) orderStreamRef.current = null;
+          void refreshOrders();
+        } else {
+          setOrders((prev) => prev.map((o) => (o.order_id === next.order_id ? { ...o, status: next.status } : o)));
         }
       } catch {
         // Ignore malformed chunks.
@@ -298,12 +318,21 @@ export default function ChatPage() {
     }
   }
 
+  async function refreshOrders() {
+    try {
+      const res = await apiFetch<{ orders: OrderHistoryItem[] }>("/api/orders");
+      setOrders(res.orders);
+    } catch {
+      // Ignore transient errors on initial load.
+    }
+  }
+
   async function refreshLatestOrder() {
     try {
       const res = await apiFetch<{ order: OrderState | null }>("/api/orders/latest");
       if (!res.order) return;
-      setOrder(res.order);
       if (!TERMINAL_ORDER_STATUSES.has(res.order.status)) {
+        setOrder(res.order);
         subscribeOrderEvents(res.order);
       } else {
         lastOrderStatusRef.current = { id: res.order.order_id, status: res.order.status };
@@ -330,7 +359,7 @@ export default function ChatPage() {
   useEffect(() => {
     fetchMe().then(async (me) => {
       if (!me) { router.replace("/login"); return; }
-      const [list] = await Promise.all([refreshConvs(), refreshCart(), refreshUsual()]);
+      const [list] = await Promise.all([refreshConvs(), refreshCart(), refreshUsual(), refreshOrders()]);
       if (list.length > 0) await openConv(list[0].id);
       await refreshLatestOrder();
       setLoading(false);
@@ -366,6 +395,47 @@ export default function ChatPage() {
       const c = await apiFetch<CartState>("/api/cart/items", {
         method: "POST",
         body: JSON.stringify({ dish_id: dishId, quantity: Math.max(0, nextQty), mode: "set" }),
+      });
+      setCart(c);
+      setPending(null);
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusyCart(false);
+    }
+  }
+
+  async function onShowStoreMenuInChat() {
+    if (!cart.restaurant_id) return;
+    setError("");
+    setLoadingMenu(true);
+    try {
+      const excl = constraints.exclude_allergens?.length
+        ? `?exclude_allergens=${encodeURIComponent(constraints.exclude_allergens.join(","))}`
+        : "";
+      const menu = await apiFetch<StoreMenu>(`/api/restaurants/${encodeURIComponent(cart.restaurant_id)}/menu${excl}`);
+      setMessages((prev) => [
+        ...prev,
+        { id: `menu-${Date.now()}-${Math.random().toString(36).slice(2)}`, role: "assistant", content: "", menu },
+      ]);
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setLoadingMenu(false);
+    }
+  }
+
+  async function onAddFromStore(dishId: string) {
+    setError(""); setBusyCart(true);
+    try {
+      const c = await apiFetch<CartState>("/api/cart/items", {
+        method: "POST",
+        body: JSON.stringify({
+          dish_id: dishId,
+          quantity: 1,
+          mode: "add",
+          ...(constraints.exclude_allergens?.length ? { exclude_allergens: constraints.exclude_allergens } : {}),
+        }),
       });
       setCart(c);
       setPending(null);
@@ -419,6 +489,7 @@ export default function ChatPage() {
         setOrder(res.order);
         subscribeOrderEvents(res.order);
         void refreshUsual();
+        void refreshOrders();
       }
     } catch (err) {
       setError(formatError(err));
@@ -434,6 +505,7 @@ export default function ChatPage() {
       const next = await apiFetch<OrderState>(`/api/orders/${order.order_id}`);
       setOrder(next);
       appendOrderStatus(next);
+      void refreshOrders();
       if (TERMINAL_ORDER_STATUSES.has(next.status)) closeOrderStream();
     } catch (err) {
       setError(formatError(err));
@@ -447,9 +519,27 @@ export default function ChatPage() {
       const next = await apiFetch<OrderState>(`/api/orders/${order.order_id}/cancel`, { method: "POST", body: "{}" });
       setOrder(next);
       appendOrderStatus(next);
+      void refreshOrders();
       closeOrderStream();
     } catch (err) {
       setError(formatError(err));
+    }
+  }
+
+  async function onReorder(orderId: string) {
+    setError("");
+    setReorderingId(orderId);
+    try {
+      const nextCart = await apiFetch<CartState>(`/api/orders/${encodeURIComponent(orderId)}/reorder`, {
+        method: "POST",
+        body: "{}",
+      });
+      setCart(nextCart);
+      setPending(null);
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setReorderingId(null);
     }
   }
 
@@ -515,10 +605,14 @@ export default function ChatPage() {
             setPending(ev.preview ?? null);
           } else if (ev.type === "cart") {
             setCart(ev.cart);
+            if (ev.cart?.items?.length && !ev.cart.restaurant_name) {
+              void refreshCart();
+            }
           } else if (ev.type === "order") {
             setOrder(ev.order);
             subscribeOrderEvents(ev.order);
             void refreshUsual();
+            void refreshOrders();
           } else if (ev.type === "error") {
             setError(ev.message);
             dropEmptyReply();
@@ -576,12 +670,54 @@ export default function ChatPage() {
               </div>
             )}
             {messages.map((m, i) => (
-              <div key={m.id ?? i} className={`msg ${m.role}`}>
-                <div>
-                  {m.content
-                    ? (m.role === "assistant" ? renderSafeText(m.content) : m.content)
-                    : (streaming && i === messages.length - 1 ? <span className="muted">Thinking...</span> : "")}
-                </div>
+              <div key={m.id ?? i} className={`msg ${m.role}${m.menu ? " msg-menu" : ""}`}>
+                {m.menu ? (
+                  <div className="chat-menu">
+                    <div className="chat-menu-title">Menu from {m.menu.name}</div>
+                    {!m.menu.open && (
+                      <div className="error" style={{ margin: "4px 0" }}>This restaurant is currently closed.</div>
+                    )}
+                    {m.menu.dishes.length === 0 ? (
+                      <div className="muted">No safe dishes available.</div>
+                    ) : (
+                      <div className="chat-menu-list">
+                        {m.menu.dishes.map((d) => {
+                          const inCartQty = cart.items.find((it) => it.dish_id === d.dish_id)?.qty ?? 0;
+                          return (
+                            <div key={d.dish_id} className="chat-menu-item">
+                              <div>
+                                <div className="chat-menu-dish">{d.name}</div>
+                                <div className="muted" style={{ fontSize: 12 }}>
+                                  ₹{d.price} · Spice {d.spice_level} · {d.veg_type}
+                                  {inCartQty > 0 ? ` · In cart: ${inCartQty}` : ""}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="secondary add-dish-btn"
+                                disabled={busyCart || streaming || !m.menu!.open}
+                                onClick={() => onAddFromStore(d.dish_id)}
+                              >
+                                {inCartQty > 0 ? "+ Add" : "Add"}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {m.menu.hidden_for_safety > 0 && (
+                      <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+                        {m.menu.hidden_for_safety} dish(es) hidden for your diet/allergens.
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div>
+                    {m.content
+                      ? (m.role === "assistant" ? renderSafeText(m.content) : m.content)
+                      : (streaming && i === messages.length - 1 ? <span className="muted">Thinking...</span> : "")}
+                  </div>
+                )}
                 {m.trace && m.trace.length > 0 && (
                   <details className="trace" open={streaming && i === messages.length - 1}>
                     <summary>Tools ({m.trace.length})</summary>
@@ -705,6 +841,16 @@ export default function ChatPage() {
                 <span>₹{cart.total}</span>
               </div>
               {cart.over_budget && <div className="error" style={{ margin: 0 }}>Over your default profile budget.</div>}
+              {cart.restaurant_id && cart.restaurant_name && (
+                <button
+                  type="button"
+                  className="secondary store-menu-toggle"
+                  disabled={busyCart || streaming || loadingMenu}
+                  onClick={onShowStoreMenuInChat}
+                >
+                  {loadingMenu ? "Loading menu..." : `Add more from ${cart.restaurant_name}`}
+                </button>
+              )}
               <button className="secondary" disabled={busyCart || streaming} onClick={onPreviewClick}>Preview order</button>
             </>
           )}
@@ -751,6 +897,41 @@ export default function ChatPage() {
                 )}
               </div>
             </div>
+          )}
+
+          {orders.length > 0 && (
+            <details className="order-history">
+              <summary>Order history ({orders.length})</summary>
+              <div className="order-history-list">
+                {orders.map((ho) => (
+                  <div key={ho.order_id} className="history-item">
+                    <div className="row" style={{ justifyContent: "space-between" }}>
+                      <strong>#{ho.order_id.slice(0, 8)}</strong>
+                      <span className="status-pill">{ho.status}</span>
+                    </div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {ho.restaurant_name} · {new Date(ho.created_at).toLocaleString()}
+                    </div>
+                    <ul className="history-dishes">
+                      {ho.items.map((it) => (
+                        <li key={it.dish_id}>{it.qty}× {it.name}</li>
+                      ))}
+                    </ul>
+                    <div className="row" style={{ justifyContent: "space-between" }}>
+                      <span>₹{ho.total}</span>
+                      <button
+                        type="button"
+                        className="secondary reorder-btn"
+                        disabled={busyCart || streaming || reorderingId !== null}
+                        onClick={() => onReorder(ho.order_id)}
+                      >
+                        {reorderingId === ho.order_id ? "Adding..." : "Reorder"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </details>
           )}
         </aside>
       </div>

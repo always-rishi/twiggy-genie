@@ -368,3 +368,34 @@ export async function cancel(u: any, id: string) {
   const o = await track(u, id);
   fail(`Cannot cancel an order that is ${o.status}`);
 }
+export async function reorder(u: any, orderId: string) {
+  return tx(async (run) => {
+    const fresh = await lockUser(u, run);
+    const [o] = await run("select * from orders where id::text=$1 and user_id=$2", [orderId, fresh.id]);
+    if (!o) fail("No such order", 404);
+    const items: Array<{ dish_id: string; qty: number }> = Array.isArray(o.items) ? o.items : [];
+    if (!items.length) fail("Order has no items");
+    const cartExcl = await getCartExclusions(fresh.id, run);
+    const eff = withExclusions(fresh, cartExcl);
+    const existing = await rows(fresh, run);
+    for (const item of items) {
+      const qty = Number(item.qty);
+      if (!Number.isInteger(qty) || qty < 1) fail("Invalid item quantity");
+      const [d] = await run("select * from dishes where id=$1", [item.dish_id]);
+      if (!d) fail("No such dish");
+      const bad = violation(d, eff);
+      if (bad) fail(`${d.name} ${bad}`);
+      await orderable(fresh, d.restaurant_id, run);
+      if (existing.some((x) => x.restaurant_id !== d.restaurant_id) || d.restaurant_id !== o.restaurant_id) {
+        fail("Cart has items from another restaurant. Remove them first.");
+      }
+    }
+    for (const item of items) {
+      await run(
+        "insert into cart_items values($1,$2,$3) on conflict(user_id,dish_id) do update set qty=cart_items.qty+excluded.qty",
+        [fresh.id, item.dish_id, Number(item.qty)]
+      );
+    }
+    return cart(fresh, run);
+  });
+}

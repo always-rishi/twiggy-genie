@@ -211,17 +211,79 @@ app.get("/api/restaurants/:id/menu", requireSession, async (req, res) => {
   try { res.json(await s.menu((req as any).sessionUser, req.params.id, p.data.exclude_allergens)); }
   catch (e) { sendErr(res, e); }
 });
+async function attachCartStore(userId: string, cart: any) {
+  if (!cart?.items?.length) return { ...cart, restaurant_id: null, restaurant_name: null };
+  const [r] = await q<{ id: string; name: string }>(
+    `select r.id, r.name
+     from cart_items c
+     join dishes d on d.id = c.dish_id
+     join restaurants r on r.id = d.restaurant_id
+     where c.user_id = $1
+     limit 1`,
+    [userId]
+  );
+  return { ...cart, restaurant_id: r?.id ?? null, restaurant_name: r?.name ?? null };
+}
 app.get("/api/cart", requireSession, async (req, res) => {
-  try { res.json(await s.cart((req as any).sessionUser)); }
-  catch (e) { sendErr(res, e); }
+  try {
+    const u = (req as any).sessionUser;
+    res.json(await attachCartStore(u.id, await s.cart(u)));
+  } catch (e) { sendErr(res, e); }
 });
 app.post("/api/cart/items", requireSession, requireCsrf, async (req, res) => {
   const p = cartItemSchema.safeParse(req.body);
   if (!p.success) return void res.status(400).json({ error: p.error.issues });
   try {
-    const out = await s.addToCart((req as any).sessionUser, p.data.dish_id, p.data.quantity, p.data.mode, p.data.exclude_allergens);
-    await clearPendingPreview((req as any).sessionUser.id);
-    res.json(out);
+    const u = (req as any).sessionUser;
+    const out = await s.addToCart(u, p.data.dish_id, p.data.quantity, p.data.mode, p.data.exclude_allergens);
+    await clearPendingPreview(u.id);
+    res.json(await attachCartStore(u.id, out));
+  } catch (e) { sendErr(res, e); }
+});
+app.get("/api/orders", requireSession, async (req, res) => {
+  try {
+    const u = (req as any).sessionUser;
+    const rows = await q<{
+      id: string;
+      restaurant_id: string;
+      restaurant_name: string;
+      total: number;
+      created_at: number;
+      items: Array<{ dish_id: string; name: string; qty: number }>;
+    }>(
+      `select o.id, o.restaurant_id, r.name as restaurant_name, o.total, o.created_at,
+              coalesce(
+                (select jsonb_agg(jsonb_build_object(
+                   'dish_id', item->>'dish_id',
+                   'name', coalesce(d.name, item->>'dish_id'),
+                   'qty', (item->>'qty')::int
+                 ) order by ord)
+                 from jsonb_array_elements(o.items) with ordinality as t(item, ord)
+                 left join dishes d on d.id = item->>'dish_id'),
+                '[]'::jsonb
+              ) as items
+       from orders o
+       join restaurants r on r.id = o.restaurant_id
+       where o.user_id = $1
+       order by o.created_at desc, o.id desc
+       limit 50`,
+      [u.id]
+    );
+    const orders = await Promise.all(
+      rows.map(async (row) => {
+        const tracked = await s.track(u, row.id);
+        return {
+          order_id: row.id,
+          restaurant_id: row.restaurant_id,
+          restaurant_name: row.restaurant_name,
+          status: tracked.status,
+          total: row.total,
+          created_at: Number(row.created_at),
+          items: row.items,
+        };
+      })
+    );
+    res.json({ orders });
   } catch (e) { sendErr(res, e); }
 });
 app.post("/api/orders/preview", requireSession, requireCsrf, async (req, res) => {
@@ -355,6 +417,14 @@ app.get("/api/orders/:id/events", requireSession, async (req, res) => {
 app.post("/api/orders/:id/cancel", requireSession, requireCsrf, async (req, res) => {
   try { res.json(await s.cancel((req as any).sessionUser, req.params.id)); }
   catch (e) { sendErr(res, e); }
+});
+app.post("/api/orders/:id/reorder", requireSession, requireCsrf, async (req, res) => {
+  try {
+    const u = (req as any).sessionUser;
+    const out = await s.reorder(u, req.params.id);
+    await clearPendingPreview(u.id);
+    res.json(await attachCartStore(u.id, out));
+  } catch (e) { sendErr(res, e); }
 });
 
 const chatSchema = z.object({ conversation_id: str.min(1).optional(), message: str.trim().min(1).max(2000) });

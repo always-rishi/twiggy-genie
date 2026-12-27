@@ -508,3 +508,107 @@ test("GET /api/orders/latest returns the current user's most recent order with s
     close();
   }
 });
+
+test("GET /api/orders returns user order history with item names, and POST /api/orders/:id/reorder enforces safety rules atomically", async () => {
+  const prevNow = process.env.FIXED_NOW;
+  const t0 = Date.parse("2026-12-25T13:00:00+05:30");
+  process.env.FIXED_NOW = new Date(t0).toISOString();
+  const { base, close } = start();
+  try {
+    assert.equal((await fetch(`${base}/api/orders`)).status, 401);
+    assert.equal((await fetch(`${base}/api/orders/fake/reorder`, { method: "POST" })).status, 401);
+
+    const A = await signupUser(base, "hist-a@example.com", "nonveg");
+    const B = await signupUser(base, "hist-b@example.com", "nonveg");
+    const hdrA = { "content-type": "application/json", cookie: A.cookie, "x-csrf-token": A.csrf };
+    const hdrB = { "content-type": "application/json", cookie: B.cookie, "x-csrf-token": B.csrf };
+
+    assert.deepEqual(await (await fetch(`${base}/api/orders`, { headers: { cookie: A.cookie } })).json(), { orders: [] });
+
+    // Pick one open restaurant with a safe dish and a peanut dish
+    const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+    const [rest] = await q(`
+      select r.id, r.name from restaurants r
+      where ${open}
+        and exists (select 1 from dishes d where d.restaurant_id=r.id and array_length(d.allergens, 1) is null and d.price<=350)
+        and exists (select 1 from dishes d where d.restaurant_id=r.id and 'peanut'=any(d.allergens) and d.price<=350)
+      limit 1`);
+    assert.ok(rest);
+    const [safeDish] = await q("select id, name from dishes where restaurant_id=$1 and array_length(allergens, 1) is null and price<=350 limit 1", [rest.id]);
+    const [peanutDish] = await q("select id, name from dishes where restaurant_id=$1 and 'peanut'=any(allergens) and price<=350 limit 1", [rest.id]);
+    const [otherRestDish] = await q(`select d.id from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and r.id<>$1 and d.price<=350 limit 1`, [rest.id]);
+    assert.ok(safeDish && peanutDish && otherRestDish);
+
+    // Order 1: 2-item order (safeDish x2 + peanutDish x1)
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: safeDish.id, quantity: 2, mode: "set" }) })).status, 200);
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: peanutDish.id, quantity: 1, mode: "set" }) })).status, 200);
+    const pv1 = (await (await fetch(`${base}/api/orders/preview`, { method: "POST", headers: hdrA, body: "{}" })).json()) as any;
+    const o1 = (await (await fetch(`${base}/api/orders`, { method: "POST", headers: hdrA, body: JSON.stringify({ confirmation_id: pv1.confirmation_id }) })).json()) as any;
+
+    // Order 2: single safe dish later
+    process.env.FIXED_NOW = new Date(t0 + 60_000).toISOString();
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: safeDish.id, quantity: 1, mode: "set" }) })).status, 200);
+    const pv2 = (await (await fetch(`${base}/api/orders/preview`, { method: "POST", headers: hdrA, body: "{}" })).json()) as any;
+    const o2 = (await (await fetch(`${base}/api/orders`, { method: "POST", headers: hdrA, body: JSON.stringify({ confirmation_id: pv2.confirmation_id }) })).json()) as any;
+
+    // History returns newest first with restaurant name, item names, quantities, and live statuses from track()
+    const listA = (await (await fetch(`${base}/api/orders`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.equal(listA.orders.length, 2);
+    assert.equal(listA.orders[0].order_id, o2.order_id);
+    assert.equal(listA.orders[0].status, "PLACED");
+    assert.equal(listA.orders[0].restaurant_name, rest.name);
+    assert.deepEqual(listA.orders[0].items, [{ dish_id: safeDish.id, name: safeDish.name, qty: 1 }]);
+    assert.equal(listA.orders[1].order_id, o1.order_id);
+    assert.equal(listA.orders[1].status, "ACCEPTED");
+    assert.equal(listA.orders[1].items.length, 2);
+    assert.ok(listA.orders[1].items.some((i: any) => i.name === safeDish.name && i.qty === 2));
+    assert.ok(listA.orders[1].items.some((i: any) => i.name === peanutDish.name && i.qty === 1));
+
+    // CSRF required and cross-user isolation on reorder
+    assert.equal((await fetch(`${base}/api/orders/${o1.order_id}/reorder`, { method: "POST", headers: { cookie: A.cookie } })).status, 403);
+    assert.deepEqual(await (await fetch(`${base}/api/orders`, { headers: { cookie: B.cookie } })).json(), { orders: [] });
+    assert.equal((await fetch(`${base}/api/orders/${o1.order_id}/reorder`, { method: "POST", headers: hdrB })).status, 404);
+
+    // Reorder adds all items into cart and returns store info for "Add more from <store>"
+    const reOk = await fetch(`${base}/api/orders/${o1.order_id}/reorder`, { method: "POST", headers: hdrA });
+    assert.equal(reOk.status, 200);
+    const reCart = (await reOk.json()) as any;
+    assert.equal(reCart.restaurant_id, rest.id);
+    assert.equal(reCart.restaurant_name, rest.name);
+    assert.equal(reCart.items.length, 2);
+    assert.equal(reCart.items.find((i: any) => i.dish_id === safeDish.id).qty, 2);
+    assert.equal(reCart.items.find((i: any) => i.dish_id === peanutDish.id).qty, 1);
+
+    const getCart = (await (await fetch(`${base}/api/cart`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.equal(getCart.restaurant_id, rest.id);
+    assert.equal(getCart.restaurant_name, rest.name);
+
+    // Clear cart, then verify empty cart has null store info and reorder rejects when restaurant is closed
+    await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: safeDish.id, quantity: 0, mode: "set" }) });
+    const clearedCart = (await (await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: peanutDish.id, quantity: 0, mode: "set" }) })).json()) as any;
+    assert.equal(clearedCart.restaurant_id, null);
+    assert.equal(clearedCart.restaurant_name, null);
+    process.env.FIXED_NOW = "2026-12-25T05:00:00+05:30";
+    assert.equal((await fetch(`${base}/api/orders/${o1.order_id}/reorder`, { method: "POST", headers: hdrA })).status, 400);
+    assert.equal(((await (await fetch(`${base}/api/cart`, { headers: { cookie: A.cookie } })).json()) as any).items.length, 0);
+
+    // Re-open, add item from another restaurant -> reorder rejects without modifying cart
+    process.env.FIXED_NOW = new Date(t0 + 60_000).toISOString();
+    await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: otherRestDish.id, quantity: 1, mode: "set" }) });
+    assert.equal((await fetch(`${base}/api/orders/${o1.order_id}/reorder`, { method: "POST", headers: hdrA })).status, 400);
+    const kept = (await (await fetch(`${base}/api/cart`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.deepEqual(kept.items.map((i: any) => i.dish_id), [otherRestDish.id]);
+
+    // Clear cart, add peanut allergen to profile -> reorder of 2-item order fails atomically (no partial cart)
+    await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdrA, body: JSON.stringify({ dish_id: otherRestDish.id, quantity: 0, mode: "set" }) });
+    assert.equal((await fetch(`${base}/api/profile`, { method: "PATCH", headers: hdrA, body: JSON.stringify({ allergens: ["peanut"] }) })).status, 200);
+    const reBad = await fetch(`${base}/api/orders/${o1.order_id}/reorder`, { method: "POST", headers: hdrA });
+    assert.equal(reBad.status, 400);
+    assert.match(((await reBad.json()) as any).error, /peanut/i);
+    assert.equal(((await (await fetch(`${base}/api/cart`, { headers: { cookie: A.cookie } })).json()) as any).items.length, 0);
+  } finally {
+    if (prevNow === undefined) delete process.env.FIXED_NOW;
+    else process.env.FIXED_NOW = prevNow;
+    close();
+  }
+});
