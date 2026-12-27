@@ -442,3 +442,69 @@ test("GET /api/orders/usual returns each user's most frequently ordered non-canc
     close();
   }
 });
+
+test("GET /api/orders/latest returns the current user's most recent order with status from track(), or null", async () => {
+  const prevNow = process.env.FIXED_NOW;
+  const t0 = Date.parse("2026-12-25T13:00:00+05:30");
+  process.env.FIXED_NOW = new Date(t0).toISOString();
+  const { base, close } = start();
+  const placeDish = async (hdr: Record<string, string>, dishId: string) => {
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdr, body: JSON.stringify({ dish_id: dishId, quantity: 1, mode: "set" }) })).status, 200);
+    const pv = (await (await fetch(`${base}/api/orders/preview`, { method: "POST", headers: hdr, body: "{}" })).json()) as any;
+    const pr = await fetch(`${base}/api/orders`, { method: "POST", headers: hdr, body: JSON.stringify({ confirmation_id: pv.confirmation_id }) });
+    assert.equal(pr.status, 201);
+    return (await pr.json()) as any;
+  };
+  try {
+    assert.equal((await fetch(`${base}/api/orders/latest`)).status, 401);
+
+    const A = await signupUser(base, "latest-a@example.com");
+    const B = await signupUser(base, "latest-b@example.com");
+    const hdrA = { "content-type": "application/json", cookie: A.cookie, "x-csrf-token": A.csrf };
+    const hdrB = { "content-type": "application/json", cookie: B.cookie, "x-csrf-token": B.csrf };
+
+    assert.deepEqual(await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: A.cookie } })).json(), { order: null });
+
+    const [dish] = await q(
+      "select d.id from dishes d join restaurants r on r.id=d.restaurant_id where r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00' and d.veg_type='veg' and d.price<=300 limit 1"
+    );
+    assert.ok(dish);
+
+    await placeDish(hdrA, dish.id);
+    process.env.FIXED_NOW = new Date(t0 + 10_000).toISOString();
+    const ord2 = await placeDish(hdrA, dish.id);
+
+    // Returns most recent order with current status from track()
+    const l1 = (await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.deepEqual(l1.order, { order_id: ord2.order_id, status: "PLACED", total: ord2.total });
+
+    // Status advances dynamically via track()
+    process.env.FIXED_NOW = new Date(t0 + 10_000 + 2 * 60_000).toISOString();
+    const l2 = (await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.equal(l2.order.status, "PREPARING");
+
+    process.env.FIXED_NOW = new Date(t0 + 10_000 + 4 * 60_000).toISOString();
+    const l3 = (await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.equal(l3.order.status, "DELIVERED");
+
+    // Cross-user isolation: B sees null, then only B's own order; A still sees ord2
+    assert.deepEqual(await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: B.cookie } })).json(), { order: null });
+    process.env.FIXED_NOW = new Date(t0 + 10_000 + 5 * 60_000).toISOString();
+    const ordB = await placeDish(hdrB, dish.id);
+    const lB = (await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: B.cookie } })).json()) as any;
+    assert.equal(lB.order.order_id, ordB.order_id);
+    assert.equal(lB.order.status, "PLACED");
+    const lA = (await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.equal(lA.order.order_id, ord2.order_id);
+    assert.equal(lA.order.status, "DELIVERED");
+
+    // Cancelled latest order reports CANCELLED
+    assert.equal((await fetch(`${base}/api/orders/${ordB.order_id}/cancel`, { method: "POST", headers: hdrB })).status, 200);
+    const lBc = (await (await fetch(`${base}/api/orders/latest`, { headers: { cookie: B.cookie } })).json()) as any;
+    assert.equal(lBc.order.status, "CANCELLED");
+  } finally {
+    if (prevNow === undefined) delete process.env.FIXED_NOW;
+    else process.env.FIXED_NOW = prevNow;
+    close();
+  }
+});

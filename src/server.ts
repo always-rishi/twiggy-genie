@@ -260,6 +260,16 @@ app.get("/api/orders/usual", requireSession, async (req, res) => {
     res.json({ usual: row ?? null });
   } catch (e) { sendErr(res, e); }
 });
+app.get("/api/orders/latest", requireSession, async (req, res) => {
+  try {
+    const u = (req as any).sessionUser;
+    const [row] = await q<{ id: string }>(
+      "select id from orders where user_id=$1 order by created_at desc, id desc limit 1",
+      [u.id]
+    );
+    res.json({ order: row ? await s.track(u, row.id) : null });
+  } catch (e) { sendErr(res, e); }
+});
 app.get("/api/orders/:id", requireSession, async (req, res) => {
   try { res.json(await s.track((req as any).sessionUser, req.params.id)); }
   catch (e) { sendErr(res, e); }

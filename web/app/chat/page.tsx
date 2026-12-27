@@ -298,6 +298,21 @@ export default function ChatPage() {
     }
   }
 
+  async function refreshLatestOrder() {
+    try {
+      const res = await apiFetch<{ order: OrderState | null }>("/api/orders/latest");
+      if (!res.order) return;
+      setOrder(res.order);
+      if (!TERMINAL_ORDER_STATUSES.has(res.order.status)) {
+        subscribeOrderEvents(res.order);
+      } else {
+        lastOrderStatusRef.current = { id: res.order.order_id, status: res.order.status };
+      }
+    } catch {
+      // Ignore transient errors on initial load.
+    }
+  }
+
   async function openConv(id: string) {
     closeOrderStream();
     lastOrderStatusRef.current = null;
@@ -317,6 +332,7 @@ export default function ChatPage() {
       if (!me) { router.replace("/login"); return; }
       const [list] = await Promise.all([refreshConvs(), refreshCart(), refreshUsual()]);
       if (list.length > 0) await openConv(list[0].id);
+      await refreshLatestOrder();
       setLoading(false);
     });
   }, [router]);
