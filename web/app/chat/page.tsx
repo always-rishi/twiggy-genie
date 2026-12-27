@@ -29,6 +29,7 @@ type PendingPreview = {
 type OrderState = { order_id: string; status: string; total: number };
 type Conv = { id: string; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
 
+const TERMINAL_ORDER_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
 const EXAMPLE_PROMPTS = [
   "Spicy veg under ₹300, no peanuts",
   "Light jain lunch",
@@ -88,6 +89,47 @@ export default function ChatPage() {
   const [busyCart, setBusyCart] = useState(false);
   const [error, setError] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
+  const orderStreamRef = useRef<EventSource | null>(null);
+  const lastOrderStatusRef = useRef<{ id: string; status: string } | null>(null);
+
+  function closeOrderStream() {
+    if (orderStreamRef.current) {
+      orderStreamRef.current.close();
+      orderStreamRef.current = null;
+    }
+  }
+
+  function appendOrderStatus(next: OrderState) {
+    if (lastOrderStatusRef.current?.id === next.order_id && lastOrderStatusRef.current.status === next.status) return;
+    lastOrderStatusRef.current = { id: next.order_id, status: next.status };
+    setMessages((prev) => [...prev, { role: "assistant", content: `Order #${next.order_id.slice(0, 8)} status: ${next.status}.` }]);
+  }
+
+  function subscribeOrderEvents(placed: OrderState) {
+    closeOrderStream();
+    lastOrderStatusRef.current = { id: placed.order_id, status: placed.status };
+    if (TERMINAL_ORDER_STATUSES.has(placed.status)) return;
+    const es = new EventSource(`/api/orders/${encodeURIComponent(placed.order_id)}/events`, { withCredentials: true });
+    orderStreamRef.current = es;
+    es.onmessage = (event) => {
+      try {
+        const next = JSON.parse(event.data) as OrderState;
+        setOrder(next);
+        appendOrderStatus(next);
+        if (TERMINAL_ORDER_STATUSES.has(next.status)) {
+          es.close();
+          if (orderStreamRef.current === es) orderStreamRef.current = null;
+        }
+      } catch {
+        // Ignore malformed chunks.
+      }
+    };
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED && orderStreamRef.current === es) {
+        orderStreamRef.current = null;
+      }
+    };
+  }
 
   async function refreshConvs() {
     const res = await apiFetch<{ conversations: Conv[] }>("/api/conversations");
@@ -101,6 +143,8 @@ export default function ChatPage() {
   }
 
   async function openConv(id: string) {
+    closeOrderStream();
+    lastOrderStatusRef.current = null;
     const res = await apiFetch<{ conversation: Conv; messages: ChatMsg[] }>(`/api/conversations/${id}`);
     setConvId(res.conversation.id);
     setMessages(res.messages);
@@ -109,6 +153,8 @@ export default function ChatPage() {
     setOrder(null);
     await refreshCart();
   }
+
+  useEffect(() => () => closeOrderStream(), []);
 
   useEffect(() => {
     fetchMe().then(async (me) => {
@@ -131,6 +177,8 @@ export default function ChatPage() {
 
   async function onNewChat() {
     setError("");
+    closeOrderStream();
+    lastOrderStatusRef.current = null;
     const res = await apiFetch<{ conversation: Conv }>("/api/conversations", { method: "POST", body: "{}" });
     setConvId(res.conversation.id);
     setMessages([]);
@@ -193,8 +241,11 @@ export default function ChatPage() {
       }>("/api/chat/confirm", { method: "POST", body: JSON.stringify(payload) });
       setPending(res.pendingPreview);
       setCart(res.cart);
-      if (res.order) setOrder(res.order);
       setMessages((prev) => [...prev, { role: "assistant", content: res.text, trace: res.toolCalls }]);
+      if (res.order) {
+        setOrder(res.order);
+        subscribeOrderEvents(res.order);
+      }
     } catch (err) {
       setError(formatError(err));
     } finally {
@@ -206,7 +257,10 @@ export default function ChatPage() {
     if (!order) return;
     setError("");
     try {
-      setOrder(await apiFetch<OrderState>(`/api/orders/${order.order_id}`));
+      const next = await apiFetch<OrderState>(`/api/orders/${order.order_id}`);
+      setOrder(next);
+      appendOrderStatus(next);
+      if (TERMINAL_ORDER_STATUSES.has(next.status)) closeOrderStream();
     } catch (err) {
       setError(formatError(err));
     }
@@ -216,7 +270,10 @@ export default function ChatPage() {
     if (!order) return;
     setError("");
     try {
-      setOrder(await apiFetch<OrderState>(`/api/orders/${order.order_id}/cancel`, { method: "POST", body: "{}" }));
+      const next = await apiFetch<OrderState>(`/api/orders/${order.order_id}/cancel`, { method: "POST", body: "{}" });
+      setOrder(next);
+      appendOrderStatus(next);
+      closeOrderStream();
     } catch (err) {
       setError(formatError(err));
     }
@@ -229,17 +286,14 @@ export default function ChatPage() {
     setInput(""); setError(""); setStreaming(true);
 
     const trace: TraceEntry[] = [];
-    setMessages((prev) => [...prev, { role: "user", content: text }, { role: "assistant", content: "", trace: [] }]);
-    const updateLast = (fn: (m: ChatMsg) => ChatMsg) =>
-      setMessages((prev) => prev.map((m, i) => (i === prev.length - 1 ? fn(m) : m)));
-    const dropEmptyLast = () =>
-      setMessages((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && last.role === "assistant" && !last.content && (!last.trace || last.trace.length === 0)) {
-          return prev.slice(0, -1);
-        }
-        return prev;
-      });
+    const replyId = `reply-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setMessages((prev) => [...prev, { role: "user", content: text }, { id: replyId, role: "assistant", content: "", trace: [] }]);
+    const updateReply = (fn: (m: ChatMsg) => ChatMsg) =>
+      setMessages((prev) => prev.map((m) => (m.id === replyId ? fn(m) : m)));
+    const dropEmptyReply = () =>
+      setMessages((prev) =>
+        prev.filter((m) => !(m.id === replyId && !m.content && (!m.trace || m.trace.length === 0)))
+      );
 
     try {
       const res = await fetch("/api/chat", {
@@ -272,32 +326,33 @@ export default function ChatPage() {
             setConstraints(ev.constraints ?? {});
           } else if (ev.type === "tool_call") {
             trace.push({ name: ev.name, args: ev.args });
-            updateLast((m) => ({ ...m, trace: [...trace] }));
+            updateReply((m) => ({ ...m, trace: [...trace] }));
           } else if (ev.type === "tool_result") {
             const target = [...trace].reverse().find((t) => t.name === ev.name && t.result === undefined);
             if (target) { target.result = ev.result; target.isError = ev.isError; }
             else trace.push({ name: ev.name, args: {}, result: ev.result, isError: ev.isError });
-            updateLast((m) => ({ ...m, trace: [...trace] }));
+            updateReply((m) => ({ ...m, trace: [...trace] }));
           } else if (ev.type === "text") {
-            updateLast((m) => ({ ...m, content: m.content + ev.delta }));
+            updateReply((m) => ({ ...m, content: m.content + ev.delta }));
           } else if (ev.type === "preview") {
             setPending(ev.preview ?? null);
           } else if (ev.type === "cart") {
             setCart(ev.cart);
           } else if (ev.type === "order") {
             setOrder(ev.order);
+            subscribeOrderEvents(ev.order);
           } else if (ev.type === "error") {
             setError(ev.message);
-            dropEmptyLast();
+            dropEmptyReply();
           } else if (ev.type === "done") {
-            dropEmptyLast();
+            dropEmptyReply();
           }
         }
       }
       await refreshConvs();
     } catch (err) {
       setError(formatError(err));
-      dropEmptyLast();
+      dropEmptyReply();
     } finally {
       setStreaming(false);
     }

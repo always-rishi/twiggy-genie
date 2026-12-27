@@ -240,6 +240,84 @@ app.get("/api/orders/:id", requireSession, async (req, res) => {
   try { res.json(await s.track((req as any).sessionUser, req.params.id)); }
   catch (e) { sendErr(res, e); }
 });
+const TERMINAL_ORDER_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
+const MAX_ORDER_STREAMS_PER_USER = 3;
+const openOrderStreams = new Map<string, number>();
+app.get("/api/orders/:id/events", requireSession, async (req, res) => {
+  const u = (req as any).sessionUser;
+  let current: { order_id: string; status: string; total: number };
+  try {
+    current = await s.track(u, req.params.id);
+  } catch (e) {
+    if (e instanceof s.RuleError && /no such order/i.test(e.message)) {
+      return void res.status(404).json({ error: "Order not found" });
+    }
+    console.error(e);
+    return void res.status(500).json({ error: "Internal error" });
+  }
+  const active = openOrderStreams.get(u.id) ?? 0;
+  if (!TERMINAL_ORDER_STATUSES.has(current.status) && active >= MAX_ORDER_STREAMS_PER_USER) {
+    return void res.status(429).json({ error: "Too many open order streams" });
+  }
+
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+  res.write("retry: 3000\n\n");
+  res.write(`data: ${JSON.stringify(current)}\n\n`);
+  if (TERMINAL_ORDER_STATUSES.has(current.status)) {
+    return void res.end();
+  }
+
+  openOrderStreams.set(u.id, active + 1);
+  let closed = false;
+  let polling = false;
+  let lastStatus = current.status;
+  const pollMs = Math.max(20, Number(process.env.ORDER_EVENTS_POLL_MS ?? 2000));
+  const heartbeatMs = Math.max(100, Number(process.env.ORDER_EVENTS_HEARTBEAT_MS ?? 15000));
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(pollTimer);
+    clearInterval(heartbeatTimer);
+    const left = (openOrderStreams.get(u.id) ?? 1) - 1;
+    if (left <= 0) openOrderStreams.delete(u.id);
+    else openOrderStreams.set(u.id, left);
+  };
+  const pollTimer = setInterval(async () => {
+    if (closed || polling) return;
+    if (res.writableEnded || res.destroyed) return cleanup();
+    polling = true;
+    try {
+      const next = await s.track(u, current.order_id);
+      if (closed || res.writableEnded || res.destroyed) return cleanup();
+      if (next.status !== lastStatus) {
+        lastStatus = next.status;
+        res.write(`data: ${JSON.stringify(next)}\n\n`);
+        if (TERMINAL_ORDER_STATUSES.has(next.status)) {
+          cleanup();
+          res.end();
+        }
+      }
+    } catch (e) {
+      if (!(e instanceof s.RuleError)) console.error(e);
+      if (!closed) {
+        cleanup();
+        res.end();
+      }
+    } finally {
+      polling = false;
+    }
+  }, pollMs);
+  const heartbeatTimer = setInterval(() => {
+    if (closed || res.writableEnded || res.destroyed) return cleanup();
+    res.write(": ping\n\n");
+  }, heartbeatMs);
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+});
 app.post("/api/orders/:id/cancel", requireSession, requireCsrf, async (req, res) => {
   try { res.json(await s.cancel((req as any).sessionUser, req.params.id)); }
   catch (e) { sendErr(res, e); }

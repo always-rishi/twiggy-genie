@@ -266,3 +266,113 @@ test("MCP exposes exclude_allergens with guidance on search, get_menu, add_to_ca
     close();
   }
 });
+
+test("GET /api/orders/:id/events enforces auth, 404 scoping, stream cap (3/user), status updates, terminal close, and disconnect cleanup", async () => {
+  const prevPoll = process.env.ORDER_EVENTS_POLL_MS;
+  const prevHb = process.env.ORDER_EVENTS_HEARTBEAT_MS;
+  const prevNow = process.env.FIXED_NOW;
+  const t0 = Date.parse("2026-12-25T13:00:00+05:30");
+  process.env.FIXED_NOW = new Date(t0).toISOString();
+  process.env.ORDER_EVENTS_POLL_MS = "30";
+  process.env.ORDER_EVENTS_HEARTBEAT_MS = "100";
+
+  const { base, close } = start();
+  const readSseEvents = async (res: Response, stopWhen?: (ev: any) => boolean) => {
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const events: any[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop() ?? "";
+      for (const chunk of parts) {
+        const line = chunk.split("\n").find((l) => l.startsWith("data: "));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(6));
+        events.push(ev);
+        if (stopWhen?.(ev)) return events;
+      }
+    }
+    return events;
+  };
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const placeOrder = async (hdr: Record<string, string>, dishId: string) => {
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdr, body: JSON.stringify({ dish_id: dishId, quantity: 1, mode: "set" }) })).status, 200);
+    const pv = (await (await fetch(`${base}/api/orders/preview`, { method: "POST", headers: hdr, body: "{}" })).json()) as any;
+    const pr = await fetch(`${base}/api/orders`, { method: "POST", headers: hdr, body: JSON.stringify({ confirmation_id: pv.confirmation_id }) });
+    assert.equal(pr.status, 201);
+    return (await pr.json()) as any;
+  };
+
+  try {
+    const A = await signupUser(base, "sse-a@example.com");
+    const B = await signupUser(base, "sse-b@example.com");
+    const hdrA = { "content-type": "application/json", cookie: A.cookie, "x-csrf-token": A.csrf };
+    const open = "r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00'";
+    const [dish] = await q(`select d.id from dishes d join restaurants r on r.id=d.restaurant_id where ${open} and d.veg_type='veg' and d.price<=300 limit 1`);
+    assert.ok(dish);
+    const order = await placeOrder(hdrA, dish.id);
+
+    // 401 unauthenticated, 404 for another user and unknown order
+    assert.equal((await fetch(`${base}/api/orders/${order.order_id}/events`)).status, 401);
+    assert.equal((await fetch(`${base}/api/orders/${order.order_id}/events`, { headers: { cookie: B.cookie } })).status, 404);
+    assert.equal((await fetch(`${base}/api/orders/does-not-exist/events`, { headers: { cookie: A.cookie } })).status, 404);
+
+    // Stream cap: 3 open streams per user allowed, 4th returns 429; aborting frees slot
+    const ctrls = [new AbortController(), new AbortController(), new AbortController()];
+    const opened = await Promise.all(ctrls.map((c) => fetch(`${base}/api/orders/${order.order_id}/events`, { headers: { cookie: A.cookie }, signal: c.signal })));
+    for (const r of opened) {
+      assert.equal(r.status, 200);
+      assert.match(r.headers.get("content-type") ?? "", /text\/event-stream/);
+    }
+    assert.equal((await fetch(`${base}/api/orders/${order.order_id}/events`, { headers: { cookie: A.cookie } })).status, 429);
+    ctrls[0].abort();
+    await wait(60);
+    const replacement = new AbortController();
+    const r4 = await fetch(`${base}/api/orders/${order.order_id}/events`, { headers: { cookie: A.cookie }, signal: replacement.signal });
+    assert.equal(r4.status, 200);
+    ctrls[1].abort();
+    ctrls[2].abort();
+    replacement.abort();
+    await wait(60);
+
+    // Progression: PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED and closes
+    const progRes = await fetch(`${base}/api/orders/${order.order_id}/events`, { headers: { cookie: A.cookie } });
+    assert.equal(progRes.status, 200);
+    const progPromise = readSseEvents(progRes);
+    for (const step of [1, 2, 3, 4]) {
+      await wait(60);
+      process.env.FIXED_NOW = new Date(t0 + step * 60_000).toISOString();
+    }
+    const progEvents = await progPromise;
+    assert.deepEqual(progEvents.map((e) => e.status), ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]);
+
+    // Terminal DELIVERED order sends single DELIVERED event and closes immediately (does not consume a stream slot)
+    const doneRes = await fetch(`${base}/api/orders/${order.order_id}/events`, { headers: { cookie: A.cookie } });
+    assert.equal(doneRes.status, 200);
+    const doneEvents = await readSseEvents(doneRes);
+    assert.deepEqual(doneEvents.map((e) => e.status), ["DELIVERED"]);
+
+    // Mid-stream CANCELLED: emits PLACED then CANCELLED and closes
+    process.env.FIXED_NOW = new Date(t0).toISOString();
+    const order2 = await placeOrder(hdrA, dish.id);
+    const cancelStream = await fetch(`${base}/api/orders/${order2.order_id}/events`, { headers: { cookie: A.cookie } });
+    assert.equal(cancelStream.status, 200);
+    const cancelPromise = readSseEvents(cancelStream);
+    await wait(60);
+    assert.equal((await fetch(`${base}/api/orders/${order2.order_id}/cancel`, { method: "POST", headers: hdrA })).status, 200);
+    const cancelEvents = await cancelPromise;
+    assert.deepEqual(cancelEvents.map((e) => e.status), ["PLACED", "CANCELLED"]);
+  } finally {
+    if (prevPoll === undefined) delete process.env.ORDER_EVENTS_POLL_MS;
+    else process.env.ORDER_EVENTS_POLL_MS = prevPoll;
+    if (prevHb === undefined) delete process.env.ORDER_EVENTS_HEARTBEAT_MS;
+    else process.env.ORDER_EVENTS_HEARTBEAT_MS = prevHb;
+    if (prevNow === undefined) delete process.env.FIXED_NOW;
+    else process.env.FIXED_NOW = prevNow;
+    close();
+  }
+});
