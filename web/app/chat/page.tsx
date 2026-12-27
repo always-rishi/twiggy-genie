@@ -88,9 +88,88 @@ export default function ChatPage() {
   const [streaming, setStreaming] = useState(false);
   const [busyCart, setBusyCart] = useState(false);
   const [error, setError] = useState("");
+  const [canMic, setCanMic] = useState(false);
+  const [canSpeak, setCanSpeak] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [speakReplies, setSpeakReplies] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const orderStreamRef = useRef<EventSource | null>(null);
   const lastOrderStatusRef = useRef<{ id: string; status: string } | null>(null);
+  const recognitionRef = useRef<any>(null);
+  const speakRef = useRef(false);
+
+  useEffect(() => {
+    speakRef.current = speakReplies;
+    if (!speakReplies && typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, [speakReplies]);
+
+  useEffect(() => {
+    const w = window as any;
+    setCanMic(Boolean(w.SpeechRecognition || w.webkitSpeechRecognition));
+    setCanSpeak(typeof w.speechSynthesis !== "undefined" && typeof w.SpeechSynthesisUtterance !== "undefined");
+    return () => {
+      recognitionRef.current?.abort();
+      recognitionRef.current = null;
+      if (typeof w.speechSynthesis !== "undefined") w.speechSynthesis.cancel();
+    };
+  }, []);
+
+  function speakText(text: string) {
+    if (!speakRef.current || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const clean = text.replace(/[`*_#]+/g, "").replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utt = new SpeechSynthesisUtterance(clean);
+      utt.lang = "en-IN";
+      window.speechSynthesis.speak(utt);
+    } catch {
+      // Ignore browser speech errors.
+    }
+  }
+
+  function toggleMic() {
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const w = window as any;
+    const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Ctor) return;
+    setError("");
+    const rec = new Ctor();
+    rec.lang = "en-IN";
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.onstart = () => setListening(true);
+    rec.onresult = (ev: any) => {
+      let transcript = "";
+      for (let i = 0; i < ev.results.length; i++) {
+        transcript += ev.results[i][0]?.transcript ?? "";
+      }
+      setInput(transcript.trim());
+    };
+    rec.onerror = (ev: any) => {
+      if (ev.error !== "aborted" && ev.error !== "no-speech") {
+        setError(`Voice input failed (${ev.error}).`);
+      }
+    };
+    rec.onend = () => {
+      setListening(false);
+      if (recognitionRef.current === rec) recognitionRef.current = null;
+    };
+    recognitionRef.current = rec;
+    if (typeof w.speechSynthesis !== "undefined") w.speechSynthesis.cancel();
+    try {
+      rec.start();
+    } catch {
+      setListening(false);
+      recognitionRef.current = null;
+      setError("Could not start voice input.");
+    }
+  }
 
   function closeOrderStream() {
     if (orderStreamRef.current) {
@@ -102,7 +181,9 @@ export default function ChatPage() {
   function appendOrderStatus(next: OrderState) {
     if (lastOrderStatusRef.current?.id === next.order_id && lastOrderStatusRef.current.status === next.status) return;
     lastOrderStatusRef.current = { id: next.order_id, status: next.status };
-    setMessages((prev) => [...prev, { role: "assistant", content: `Order #${next.order_id.slice(0, 8)} status: ${next.status}.` }]);
+    const line = `Order #${next.order_id.slice(0, 8)} status: ${next.status}.`;
+    setMessages((prev) => [...prev, { role: "assistant", content: line }]);
+    speakText(line);
   }
 
   function subscribeOrderEvents(placed: OrderState) {
@@ -242,6 +323,7 @@ export default function ChatPage() {
       setPending(res.pendingPreview);
       setCart(res.cart);
       setMessages((prev) => [...prev, { role: "assistant", content: res.text, trace: res.toolCalls }]);
+      speakText(res.text);
       if (res.order) {
         setOrder(res.order);
         subscribeOrderEvents(res.order);
@@ -283,9 +365,11 @@ export default function ChatPage() {
     e.preventDefault();
     const text = input.trim();
     if (!text || streaming) return;
+    if (listening) recognitionRef.current?.abort();
     setInput(""); setError(""); setStreaming(true);
 
     const trace: TraceEntry[] = [];
+    let replyText = "";
     const replyId = `reply-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     setMessages((prev) => [...prev, { role: "user", content: text }, { id: replyId, role: "assistant", content: "", trace: [] }]);
     const updateReply = (fn: (m: ChatMsg) => ChatMsg) =>
@@ -333,6 +417,7 @@ export default function ChatPage() {
             else trace.push({ name: ev.name, args: {}, result: ev.result, isError: ev.isError });
             updateReply((m) => ({ ...m, trace: [...trace] }));
           } else if (ev.type === "text") {
+            replyText += ev.delta;
             updateReply((m) => ({ ...m, content: m.content + ev.delta }));
           } else if (ev.type === "preview") {
             setPending(ev.preview ?? null);
@@ -349,6 +434,7 @@ export default function ChatPage() {
           }
         }
       }
+      if (replyText.trim()) speakText(replyText);
       await refreshConvs();
     } catch (err) {
       setError(formatError(err));
@@ -421,6 +507,30 @@ export default function ChatPage() {
           {error && <div className="error" style={{ padding: "0 12px 6px" }}>{error}</div>}
           <form className="chat-input" onSubmit={onSend}>
             <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Type your order request..." disabled={streaming} />
+            {canMic && (
+              <button
+                type="button"
+                className={`secondary voice-btn${listening ? " voice-active" : ""}`}
+                onClick={toggleMic}
+                disabled={streaming}
+                aria-label={listening ? "Stop listening" : "Speak order"}
+                title={listening ? "Stop listening" : "Speak order (fills input, review before sending)"}
+              >
+                {listening ? "Stop" : "Mic"}
+              </button>
+            )}
+            {canSpeak && (
+              <button
+                type="button"
+                className={`secondary voice-btn${speakReplies ? " voice-on" : ""}`}
+                onClick={() => setSpeakReplies((v) => !v)}
+                aria-pressed={speakReplies}
+                aria-label={speakReplies ? "Mute replies" : "Read replies aloud"}
+                title={speakReplies ? "Read replies aloud: on" : "Read replies aloud: off"}
+              >
+                {speakReplies ? "Speaker on" : "Speaker"}
+              </button>
+            )}
             <button type="submit" disabled={streaming || !input.trim()}>{streaming ? "Sending..." : "Send"}</button>
           </form>
         </section>
