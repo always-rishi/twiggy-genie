@@ -151,17 +151,34 @@ const NUMBER_WORDS: Record<string, number> = {
   eighteen: 18, nineteen: 19, twenty: 20,
 };
 
+function toNameRegexes(restaurantNames: string[]): Array<{ name: string; re: RegExp }> {
+  return [...restaurantNames]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map((name) => {
+      const pat = name.trim().split(/\s+/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+      return pat ? { name, re: new RegExp(`(?<![a-z0-9])${pat}(?![a-z0-9])`, "gi") } : null;
+    })
+    .filter((x): x is { name: string; re: RegExp } => x !== null);
+}
+
+export function matchRestaurantNames(text: string, restaurantNames: string[]): string[] {
+  const matched: string[] = [];
+  let remaining = text;
+  for (const { name, re } of toNameRegexes(restaurantNames)) {
+    let hit = false;
+    remaining = remaining.replace(re, () => { hit = true; return " "; });
+    if (hit) matched.push(name);
+  }
+  return matched;
+}
+
 export function blockedNameQuantities(
   userTexts: string[],
   historyTexts: string[],
   restaurantNames: string[]
 ): Set<number> {
-  const nameRegexes = [...restaurantNames]
-    .filter(Boolean)
-    .sort((a, b) => b.length - a.length)
-    .map((name) => name.trim().split(/\s+/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"))
-    .filter(Boolean)
-    .map((pat) => new RegExp(`(?<![a-z0-9])${pat}(?![a-z0-9])`, "gi"));
+  const nameRegexes = toNameRegexes(restaurantNames).map((x) => x.re);
 
   const blocked = new Set<number>();
   for (const text of historyTexts) {
@@ -368,7 +385,14 @@ function parseToolResult(res: any): { value: any; isError: boolean } {
   return { value: res, isError };
 }
 
-function buildSystemPrompt(u: any, constraints: ConversationConstraints, currentCart: any, recentResults: TraceEntry[], underspecified: boolean) {
+function buildSystemPrompt(
+  u: any,
+  constraints: ConversationConstraints,
+  currentCart: any,
+  recentResults: TraceEntry[],
+  underspecified: boolean,
+  matchedRestaurants: string[] = []
+) {
   const profile = { diet: u.diet, allergens: u.allergens, city: u.city, budget: u.budget ?? null, address: u.address ?? "" };
   const compactRecent = recentResults.slice(-3).map((t) => ({
     name: t.name,
@@ -391,6 +415,9 @@ function buildSystemPrompt(u: any, constraints: ConversationConstraints, current
     "- Ask at most one short clarifying question when a missing detail would change the order (for example, no dish/cuisine/meal/taste/budget yet, or 'make it two' with an empty cart). Otherwise act and state your assumptions.",
     "- You cannot place orders directly. To complete an order, call preview_order and ask the user to confirm (via Confirm button or replying 'yes'). Never claim an order was placed unless a place_order result confirmed it.",
     underspecified ? "IMPORTANT: This request has no dish, cuisine, meal, taste, or budget yet. Do NOT list dishes. Reply with exactly one short clarifying question asking what kind of food, taste, or budget they want." : "",
+    matchedRestaurants.length
+      ? matchedRestaurants.map((n) => `'${n}' is a restaurant name; its number is not a quantity.`).join(" ")
+      : "",
     `User profile: ${JSON.stringify(profile)}`,
     `Active conversation constraints (enforced by server): ${JSON.stringify(constraints)}`,
     `Current cart (includes dish_id for edits/swaps): ${JSON.stringify(currentCart)}`,
@@ -567,6 +594,7 @@ export async function runGenieTurn(opts: {
   const model = opts.model ?? getDefaultModel();
   const recentHistory = history.slice(-10);
   const restaurantNames = (await q<{ name: string }>("select name from restaurants")).map((r) => r.name);
+  const matchedRestaurants = matchRestaurantNames(opts.message, restaurantNames).filter((n) => /\d/.test(n));
   const blockedQuantities = blockedNameQuantities(
     [...recentHistory.filter((m) => m.role === "user").map((m) => String(m.content)), opts.message],
     [...recentHistory.map((m) => String(m.content)), opts.message],
@@ -592,6 +620,7 @@ export async function runGenieTurn(opts: {
 
   const mcp = await openInProcessMcp(freshUser);
   const trace: TraceEntry[] = [];
+  const addedDishIds = new Set<string>();
   let lastPreview: any | null = null;
   let latestCart: any = { items: [], total: 0, over_budget: false };
   let fullText = "";
@@ -614,12 +643,22 @@ export async function runGenieTurn(opts: {
           execute: async (rawArgs: any) => {
             const cleaned = stripNulls(rawArgs && typeof rawArgs === "object" ? rawArgs : {});
             const injected = applyConstraints(t.name, cleaned, constraints);
+            const dishId = t.name === "add_to_cart" && typeof injected.dish_id === "string" ? injected.dish_id : "";
             if (t.name === "add_to_cart" && blockedQuantities.has(Number(injected.quantity))) {
               injected.quantity = 1;
+            }
+            const qty = t.name === "add_to_cart" ? Number(injected.quantity ?? 1) : 0;
+            if (t.name === "add_to_cart" && qty > 0 && dishId && addedDishIds.has(dishId)) {
+              const msg = `Dish ${dishId} is already in the cart from this turn; do not add more.`;
+              emit({ type: "tool_call", name: t.name, args: injected });
+              trace.push({ name: t.name, args: injected, result: msg, isError: true });
+              emit({ type: "tool_result", name: t.name, result: msg, isError: true });
+              return { error: msg };
             }
             emit({ type: "tool_call", name: t.name, args: injected });
             const res = await mcp.client.callTool({ name: t.name, arguments: injected });
             const { value, isError } = parseToolResult(res);
+            if (!isError && t.name === "add_to_cart" && qty > 0 && dishId) addedDishIds.add(dishId);
             let compact = isError ? value : compactToolResult(t.name, value);
             const entry: TraceEntry = { name: t.name, args: injected, result: compact, isError };
             trace.push(entry);
@@ -672,7 +711,7 @@ export async function runGenieTurn(opts: {
       try {
         const result = streamText({
           model,
-          system: buildSystemPrompt(freshUser, constraints, latestCart, recentResults, underspecified),
+          system: buildSystemPrompt(freshUser, constraints, latestCart, recentResults, underspecified, matchedRestaurants),
           messages: attemptMessages,
           tools,
           stopWhen: isStepCount(opts.maxSteps ?? MAX_STEPS_DEFAULT),

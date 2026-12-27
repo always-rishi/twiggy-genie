@@ -697,3 +697,65 @@ test("add_to_cart blocks only unstated numbers from mentioned restaurant names a
   assert.equal(cDouble.toolCalls[0].args.quantity, 2);
   assert.equal(cDouble.cart.items[0].qty, 2);
 });
+
+test("turn tells model matched restaurant name is not a quantity, blocks repeated add_to_cart for same dish, and allows removal and other dishes", async () => {
+  const [dish1] = await q(
+    "select d.id from dishes d join restaurants r on r.id=d.restaurant_id where r.name='Dosa Co 25' and d.name='Kadai Paneer' limit 1"
+  );
+  const [dish2] = await q(
+    "select d.id from dishes d join restaurants r on r.id=d.restaurant_id where r.name='Dosa Co 25' and d.name='Jeera Rice' limit 1"
+  );
+  assert.ok(dish1 && dish2);
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+  const conv = await agent.createConversation(u.id);
+
+  // Exact live trace replay: add 1, then set 1, then add 24 -> ends at quantity 1
+  let seenSystem = "";
+  let step = 0;
+  const replayModel = new MockLanguageModelV4({
+    doStream: async (opts: any) => {
+      const sys = opts.prompt.find((m: any) => m.role === "system");
+      seenSystem = typeof sys?.content === "string" ? sys.content : JSON.stringify(sys?.content ?? "");
+      step++;
+      if (step === 1) return toolStep("r1", "add_to_cart", { dish_id: dish1.id, quantity: 1, mode: "add" });
+      if (step === 2) return toolStep("r2", "add_to_cart", { dish_id: dish1.id, quantity: 1, mode: "set" });
+      if (step === 3) return toolStep("r3", "add_to_cart", { dish_id: dish1.id, quantity: 24, mode: "add" });
+      return textStep("Added 1 Kadai Paneer.");
+    },
+  });
+  const msg = "add kadai paneer from Dosa co 25";
+  const r = await agent.runGenieTurn({ user: u, conversationId: conv.id, message: msg, model: replayModel });
+
+  // System prompt identifies restaurant name; stored user message is untouched
+  assert.match(seenSystem, /'Dosa Co 25' is a restaurant name; its number is not a quantity\./);
+  const loaded = await agent.getConversation(u.id, conv.id);
+  assert.equal(loaded.messages[0].content, msg);
+
+  // First add succeeds; second (set 1) and third (add 24) return duplicate error; cart ends at 1
+  assert.equal(r.toolCalls.length, 3);
+  assert.equal(r.toolCalls[0].isError, false);
+  assert.equal(r.toolCalls[1].isError, true);
+  assert.match(String(r.toolCalls[1].result), /already in the cart/i);
+  assert.equal(r.toolCalls[2].isError, true);
+  assert.match(String(r.toolCalls[2].result), /already in the cart/i);
+  assert.equal(r.cart.items.length, 1);
+  assert.equal(r.cart.items[0].qty, 1);
+
+  // Same turn: another dish and removal (quantity 0) still work after adding dish1
+  let s2 = 0;
+  const multiModel = new MockLanguageModelV4({
+    doStream: async () => {
+      s2++;
+      if (s2 === 1) return toolStep("m1", "add_to_cart", { dish_id: dish1.id, quantity: 1, mode: "set" });
+      if (s2 === 2) return toolStep("m2", "add_to_cart", { dish_id: dish2.id, quantity: 1, mode: "add" });
+      if (s2 === 3) return toolStep("m3", "add_to_cart", { dish_id: dish1.id, quantity: 0, mode: "set" });
+      return textStep("Updated.");
+    },
+  });
+  const r2 = await agent.runGenieTurn({ user: u, conversationId: conv.id, message: "swap for jeera rice", model: multiModel });
+  assert.equal(r2.toolCalls[0].isError, false);
+  assert.equal(r2.toolCalls[1].isError, false);
+  assert.equal(r2.toolCalls[2].isError, false);
+  assert.deepEqual(r2.cart.items.map((i: any) => ({ dish_id: i.dish_id, qty: i.qty })), [{ dish_id: dish2.id, qty: 1 }]);
+});
