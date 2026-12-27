@@ -6,6 +6,7 @@ Food ordering over MCP (Streamable HTTP) and Genie, Twiggy's own streaming web c
 - **Genie Web App (Vercel):** https://twiggy-genie-henna-mu.vercel.app/
 - **Commerce API & MCP Server (Render):** https://twiggy-genie-a2ty.onrender.com
 - **MCP Endpoint:** https://twiggy-genie-a2ty.onrender.com/mcp
+- **Live LLM:** `groq` / `openai/gpt-oss-120b`
 - **Health Check:** `GET https://twiggy-genie-a2ty.onrender.com/health` → `{"ok":true}`
 
 ## Requirements
@@ -81,7 +82,8 @@ Source: [eval/final-summary.json](eval/final-summary.json) / [eval/final.jsonl](
 
 | Metric | Value |
 |---|---|
-| Provider / Model | `groq` / `openai/gpt-oss-20b` |
+| Live deployed model | `groq` / `openai/gpt-oss-120b` |
+| Eval run model (`eval/final-summary.json`) | `groq` / `openai/gpt-oss-20b` |
 | Run date | `2026-12-26` |
 | Fixed clock (`FIXED_NOW`) | `2026-12-25T13:00:00+05:30` |
 | Recorded / Dataset | `30 / 40` (`veg`: 16, `jain`: 4, `nonveg`: 10) |
