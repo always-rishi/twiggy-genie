@@ -27,6 +27,7 @@ type PendingPreview = {
   preview: PreviewResult;
 };
 type OrderState = { order_id: string; status: string; total: number };
+type UsualDish = { dish_id: string; dish_name: string; restaurant_id: string; restaurant_name: string; order_count: number };
 type Conv = { id: string; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
 
 const TERMINAL_ORDER_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
@@ -84,6 +85,7 @@ export default function ChatPage() {
   const [cart, setCart] = useState<CartState>({ items: [], total: 0, over_budget: false });
   const [pending, setPending] = useState<PendingPreview | null>(null);
   const [order, setOrder] = useState<OrderState | null>(null);
+  const [usual, setUsual] = useState<UsualDish | null>(null);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [busyCart, setBusyCart] = useState(false);
@@ -223,6 +225,15 @@ export default function ChatPage() {
     setCart(c);
   }
 
+  async function refreshUsual() {
+    try {
+      const res = await apiFetch<{ usual: UsualDish | null }>("/api/orders/usual");
+      setUsual(res.usual);
+    } catch {
+      setUsual(null);
+    }
+  }
+
   async function openConv(id: string) {
     closeOrderStream();
     lastOrderStatusRef.current = null;
@@ -240,7 +251,7 @@ export default function ChatPage() {
   useEffect(() => {
     fetchMe().then(async (me) => {
       if (!me) { router.replace("/login"); return; }
-      const [list] = await Promise.all([refreshConvs(), refreshCart()]);
+      const [list] = await Promise.all([refreshConvs(), refreshCart(), refreshUsual()]);
       if (list.length > 0) await openConv(list[0].id);
       setLoading(false);
     });
@@ -327,6 +338,7 @@ export default function ChatPage() {
       if (res.order) {
         setOrder(res.order);
         subscribeOrderEvents(res.order);
+        void refreshUsual();
       }
     } catch (err) {
       setError(formatError(err));
@@ -426,6 +438,7 @@ export default function ChatPage() {
           } else if (ev.type === "order") {
             setOrder(ev.order);
             subscribeOrderEvents(ev.order);
+            void refreshUsual();
           } else if (ev.type === "error") {
             setError(ev.message);
             dropEmptyReply();
@@ -505,6 +518,18 @@ export default function ChatPage() {
             <div ref={endRef} />
           </div>
           {error && <div className="error" style={{ padding: "0 12px 6px" }}>{error}</div>}
+          {usual && (
+            <div style={{ padding: "6px 12px 0", borderTop: "1px solid #e2e8f0" }}>
+              <button
+                type="button"
+                className="chip-btn"
+                disabled={streaming}
+                onClick={() => setInput(`add ${usual.dish_name} from ${usual.restaurant_name}`)}
+              >
+                Your usual: {usual.dish_name} from {usual.restaurant_name}?
+              </button>
+            </div>
+          )}
           <form className="chat-input" onSubmit={onSend}>
             <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Type your order request..." disabled={streaming} />
             {canMic && (

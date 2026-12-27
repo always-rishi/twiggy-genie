@@ -759,3 +759,35 @@ test("turn tells model matched restaurant name is not a quantity, blocks repeate
   assert.equal(r2.toolCalls[2].isError, false);
   assert.deepEqual(r2.cart.items.map((i: any) => ({ dish_id: i.dish_id, qty: i.qty })), [{ dish_id: dish2.id, qty: 1 }]);
 });
+
+test("messages preserve insertion order across multiple turns under a fixed clock", async () => {
+  const { migrate } = await import("../src/db.js");
+  await migrate(); // idempotent re-run of migration 4
+
+  const tok = await s.createUser({ diet: "veg", allergens: [], city: "Bengaluru" });
+  const u = await s.authenticate(tok);
+  const conv = await agent.createConversation(u.id);
+
+  const turns = [
+    ["first user", "first reply"],
+    ["second user", "second reply"],
+    ["third user", "third reply"],
+    ["fourth user", "fourth reply"],
+  ];
+  for (const [userMsg, replyMsg] of turns) {
+    const model = new MockLanguageModelV4({ doStream: async () => textStep(replyMsg) });
+    await agent.runGenieTurn({ user: u, conversationId: conv.id, message: userMsg, model });
+  }
+
+  const loaded = await agent.getConversation(u.id, conv.id);
+  const expected = turns.flatMap(([userMsg, replyMsg]) => [
+    { role: "user", content: userMsg },
+    { role: "assistant", content: replyMsg },
+  ]);
+  assert.deepEqual(
+    loaded.messages.map((m: any) => ({ role: m.role, content: m.content })),
+    expected
+  );
+  // Confirm all messages really had identical created_at under FIXED_NOW
+  assert.equal(new Set(loaded.messages.map((m: any) => m.created_at)).size, 1);
+});

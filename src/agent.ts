@@ -369,7 +369,7 @@ export async function getConversation(userId: string, conversationId: string) {
   );
   if (!conversation) throw new s.RuleError("Conversation not found", 404);
   const messages = await q(
-    "select id, role, content, trace, created_at from messages where conversation_id=$1 order by created_at asc, id asc",
+    "select id, role, content, trace, created_at from messages where conversation_id=$1 order by created_at asc, seq asc",
     [conversation.id]
   );
   return { conversation, messages };

@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import express from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { init } from "./db.js";
+import { init, q } from "./db.js";
 import { createMcpServer } from "./mcp.js";
 import { clearPendingPreview, confirmPreview, createConversation, getConversation, listConversations, previewForConversation, runGenieTurn } from "./agent.js";
 import * as s from "./service.js";
@@ -235,6 +235,30 @@ app.post("/api/orders", requireSession, requireCsrf, async (req, res) => {
   if (!p.success) return void res.status(400).json({ error: p.error.issues });
   try { res.status(201).json(await s.place((req as any).sessionUser, p.data.confirmation_id, p.data.acknowledged_total)); }
   catch (e) { sendErr(res, e); }
+});
+app.get("/api/orders/usual", requireSession, async (req, res) => {
+  try {
+    const [row] = await q<{
+      dish_id: string;
+      dish_name: string;
+      restaurant_id: string;
+      restaurant_name: string;
+      order_count: number;
+    }>(
+      `select d.id as dish_id, d.name as dish_name, r.id as restaurant_id, r.name as restaurant_name,
+              count(distinct o.id)::int as order_count
+       from orders o
+       cross join lateral jsonb_array_elements(o.items) as item
+       join dishes d on d.id = item->>'dish_id'
+       join restaurants r on r.id = o.restaurant_id
+       where o.user_id = $1 and not o.cancelled
+       group by d.id, d.name, r.id, r.name
+       order by order_count desc, max(o.created_at) desc, d.id asc
+       limit 1`,
+      [(req as any).sessionUser.id]
+    );
+    res.json({ usual: row ?? null });
+  } catch (e) { sendErr(res, e); }
 });
 app.get("/api/orders/:id", requireSession, async (req, res) => {
   try { res.json(await s.track((req as any).sessionUser, req.params.id)); }

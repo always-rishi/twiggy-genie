@@ -73,6 +73,12 @@ const MIGRATIONS: Array<{ version: number; sql: string[] }> = [
       )`,
     ],
   },
+  {
+    version: 4,
+    sql: [
+      `alter table messages add column if not exists seq bigserial`,
+    ],
+  },
 ];
 
 export async function migrate() {

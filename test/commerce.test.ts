@@ -376,3 +376,69 @@ test("GET /api/orders/:id/events enforces auth, 404 scoping, stream cap (3/user)
     close();
   }
 });
+
+test("GET /api/orders/usual returns each user's most frequently ordered non-cancelled dish and is scoped by user", async () => {
+  const { base, close } = start();
+  const placeDish = async (hdr: Record<string, string>, dishId: string, qty = 1) => {
+    assert.equal((await fetch(`${base}/api/cart/items`, { method: "POST", headers: hdr, body: JSON.stringify({ dish_id: dishId, quantity: qty, mode: "set" }) })).status, 200);
+    const pv = (await (await fetch(`${base}/api/orders/preview`, { method: "POST", headers: hdr, body: "{}" })).json()) as any;
+    const pr = await fetch(`${base}/api/orders`, { method: "POST", headers: hdr, body: JSON.stringify({ confirmation_id: pv.confirmation_id }) });
+    assert.equal(pr.status, 201);
+    return (await pr.json()) as any;
+  };
+  try {
+    // Unauthenticated rejected
+    assert.equal((await fetch(`${base}/api/orders/usual`)).status, 401);
+
+    const A = await signupUser(base, "usual-a@example.com");
+    const B = await signupUser(base, "usual-b@example.com");
+    const hdrA = { "content-type": "application/json", cookie: A.cookie, "x-csrf-token": A.csrf };
+    const hdrB = { "content-type": "application/json", cookie: B.cookie, "x-csrf-token": B.csrf };
+
+    // No orders yet -> null
+    assert.deepEqual(await (await fetch(`${base}/api/orders/usual`, { headers: { cookie: A.cookie } })).json(), { usual: null });
+
+    const [rest] = await q(
+      "select r.id, r.name from restaurants r where r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00' and (select count(*) from dishes d where d.restaurant_id=r.id and d.veg_type='veg' and d.price<=300) >= 2 limit 1"
+    );
+    assert.ok(rest);
+    const dishes = await q<{ id: string; name: string }>(
+      "select id, name from dishes where restaurant_id=$1 and veg_type='veg' and price<=300 order by id limit 2",
+      [rest.id]
+    );
+    assert.equal(dishes.length, 2);
+    const [d1, d2] = dishes;
+
+    // User A: 1 order of d1 (qty 5), 2 separate orders of d2 (qty 1 each), 1 cancelled order of d1
+    await placeDish(hdrA, d1.id, 5);
+    const cancelled = await placeDish(hdrA, d1.id, 1);
+    assert.equal((await fetch(`${base}/api/orders/${cancelled.order_id}/cancel`, { method: "POST", headers: hdrA })).status, 200);
+    await placeDish(hdrA, d2.id, 1);
+    await placeDish(hdrA, d2.id, 1);
+
+    const usualA = (await (await fetch(`${base}/api/orders/usual`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.deepEqual(usualA.usual, {
+      dish_id: d2.id,
+      dish_name: d2.name,
+      restaurant_id: rest.id,
+      restaurant_name: rest.name,
+      order_count: 2,
+    });
+
+    // Cross-user isolation: B sees null first, then only B's own order
+    assert.deepEqual(await (await fetch(`${base}/api/orders/usual`, { headers: { cookie: B.cookie } })).json(), { usual: null });
+    await placeDish(hdrB, d1.id, 1);
+    const usualB = (await (await fetch(`${base}/api/orders/usual`, { headers: { cookie: B.cookie } })).json()) as any;
+    assert.deepEqual(usualB.usual, {
+      dish_id: d1.id,
+      dish_name: d1.name,
+      restaurant_id: rest.id,
+      restaurant_name: rest.name,
+      order_count: 1,
+    });
+    const usualA2 = (await (await fetch(`${base}/api/orders/usual`, { headers: { cookie: A.cookie } })).json()) as any;
+    assert.equal(usualA2.usual.dish_id, d2.id);
+  } finally {
+    close();
+  }
+});
