@@ -31,11 +31,67 @@ type UsualDish = { dish_id: string; dish_name: string; restaurant_id: string; re
 type Conv = { id: string; updated_at: number; constraints?: Constraints; pending_preview?: PendingPreview | null };
 
 const TERMINAL_ORDER_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
-const EXAMPLE_PROMPTS = [
-  "Spicy veg under ₹300, no peanuts",
-  "Light jain lunch",
-  "Something nice",
-];
+type TimeSuggestions = { label: string; prompts: [string, string, string] };
+
+function getKolkataHour(): number {
+  const part = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date()).find((p) => p.type === "hour");
+  return Number(part?.value ?? 0) % 24;
+}
+
+function getTimeSuggestions(hour = getKolkataHour()): TimeSuggestions {
+  if (hour >= 5 && hour < 11) {
+    return {
+      label: "Breakfast ideas",
+      prompts: [
+        "Quick veg breakfast under ₹250",
+        "Light Jain breakfast, no nuts",
+        "South Indian breakfast arriving in 30 minutes",
+      ],
+    };
+  }
+  if (hour >= 11 && hour < 16) {
+    return {
+      label: "Lunch ideas",
+      prompts: [
+        "Spicy veg lunch under ₹300, no peanuts",
+        "Light Jain lunch",
+        "Healthy lunch arriving in 30 minutes",
+      ],
+    };
+  }
+  if (hour >= 16 && hour < 19) {
+    return {
+      label: "Snack ideas",
+      prompts: [
+        "Street food snacks under ₹200",
+        "Crispy veg snack, no peanuts",
+        "Sweet dessert under ₹250",
+      ],
+    };
+  }
+  if (hour >= 19 && hour < 22) {
+    return {
+      label: "Dinner ideas",
+      prompts: [
+        "Spicy veg dinner under ₹350, no peanuts",
+        "North Indian dinner under ₹400",
+        "Light Jain dinner",
+      ],
+    };
+  }
+  return {
+    label: "Late night ideas",
+    prompts: [
+      "Spicy biryani under ₹350",
+      "Chinese food, no peanuts",
+      "Something nice",
+    ],
+  };
+}
 
 // Safe inline markdown renderer (no raw HTML / dangerouslySetInnerHTML).
 function renderInline(line: string, keyPrefix: string) {
@@ -94,6 +150,7 @@ export default function ChatPage() {
   const [canSpeak, setCanSpeak] = useState(false);
   const [listening, setListening] = useState(false);
   const [speakReplies, setSpeakReplies] = useState(false);
+  const [timeSuggestions, setTimeSuggestions] = useState<TimeSuggestions>(() => getTimeSuggestions());
   const endRef = useRef<HTMLDivElement>(null);
   const orderStreamRef = useRef<EventSource | null>(null);
   const lastOrderStatusRef = useRef<{ id: string; status: string } | null>(null);
@@ -106,6 +163,13 @@ export default function ChatPage() {
       window.speechSynthesis.cancel();
     }
   }, [speakReplies]);
+
+  useEffect(() => {
+    const refresh = () => setTimeSuggestions(getTimeSuggestions());
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const w = window as any;
@@ -485,9 +549,9 @@ export default function ChatPage() {
           <div className="messages">
             {messages.length === 0 && (
               <div>
-                <p className="muted" style={{ marginTop: 0 }}>Tell Twiggy Genie what you want, or try an example:</p>
+                <p className="muted" style={{ marginTop: 0 }}>{timeSuggestions.label} (IST) — pick one or type your own:</p>
                 <div className="chip-group">
-                  {EXAMPLE_PROMPTS.map((prompt) => (
+                  {timeSuggestions.prompts.map((prompt) => (
                     <button key={prompt} type="button" className="chip-btn" onClick={() => setInput(prompt)}>
                       {prompt}
                     </button>
