@@ -58,9 +58,9 @@ export const publicUser = (u: any) => ({
   lng: Number(u.lng),
 });
 async function cityCenter(city: string, run: QueryFn = q) {
-  const [c] = await run("select avg(lat) lat, avg(lng) lng from restaurants where city=$1", [city]);
-  if (c.lat == null) fail("Unknown city");
-  return { lat: Number(c.lat), lng: Number(c.lng) };
+  const [c] = await run("select city, avg(lat) lat, avg(lng) lng from restaurants where lower(city)=lower($1) group by city", [city.trim()]);
+  if (!c || c.lat == null) fail("Unknown city");
+  return { city: c.city as string, lat: Number(c.lat), lng: Number(c.lng) };
 }
 async function createSession(userId: string, run: QueryFn = q) {
   const sessionToken = randomBytes(32).toString("hex");
@@ -78,7 +78,7 @@ export async function createUser(p: { diet: string; allergens: string[]; city: s
   const userId = randomUUID();
   await tx(async (run) => {
     await run("insert into users(id,token_hash,diet,allergens,city,budget,lat,lng,address) values($1,null,$2,$3,$4,$5,$6,$7,'')",
-      [userId, p.diet, allergens, p.city, p.budget ?? null, c.lat, c.lng]);
+      [userId, p.diet, allergens, c.city, p.budget ?? null, c.lat, c.lng]);
     await run("insert into mcp_tokens(id,user_id,token_hash,label,created_at) values($1,$2,$3,'eval',$4)",
       [randomUUID(), userId, sha(token), now()]);
   });
@@ -101,7 +101,7 @@ export async function signup(p: { email: string; password: string; diet: string;
       const id = randomUUID();
       const [u] = await run(
         "insert into users(id,token_hash,email,password_hash,diet,allergens,city,budget,address,lat,lng) values($1,null,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *",
-        [id, email, hash, p.diet, allergens, p.city, p.budget ?? null, p.address ?? "", lat, lng]
+        [id, email, hash, p.diet, allergens, center.city, p.budget ?? null, p.address ?? "", lat, lng]
       );
       const { sessionToken, csrfToken } = await createSession(id, run);
       return { user: publicUser(u), sessionToken, csrfToken };
@@ -154,12 +154,13 @@ export async function updateProfile(
     const cur = await lockUser(u, run);
     const nextDiet = patch.diet ?? cur.diet;
     const nextAllergens = nextAllergensNorm ?? cur.allergens;
-    const nextCity = patch.city ?? cur.city;
+    let nextCity = cur.city;
     const nextBudget = patch.budget === undefined ? cur.budget : patch.budget;
     const nextAddress = patch.address ?? cur.address ?? "";
     let nextLat = cur.lat, nextLng = cur.lng;
     if (patch.city !== undefined) {
-      const center = await cityCenter(nextCity, run);
+      const center = await cityCenter(patch.city, run);
+      nextCity = center.city;
       if (nextCity !== cur.city && patch.lat === undefined) { nextLat = center.lat; nextLng = center.lng; }
     }
     if (patch.lat !== undefined && patch.lng !== undefined) { nextLat = patch.lat; nextLng = patch.lng; }
@@ -169,7 +170,7 @@ export async function updateProfile(
       [nextDiet, nextAllergens, nextCity, nextBudget, nextAddress, nextLat, nextLng, cur.id]
     );
     const sameAllergens = JSON.stringify([...nextAllergens].sort()) === JSON.stringify([...cur.allergens].sort());
-    const safetyChanged = nextDiet !== cur.diet || !sameAllergens || nextCity !== cur.city || nextAddress !== (cur.address ?? "");
+    const safetyChanged = nextDiet !== cur.diet || !sameAllergens || nextCity !== cur.city || nextAddress !== (cur.address ?? "") || nextBudget !== cur.budget;
     if (!safetyChanged) return { profile: publicUser(fresh), previews_invalidated: 0, cart_issues: [] as Array<{ dish_id: string; name: string; reason: string }> };
 
     const inv = await run("update previews set used=true where user_id=$1 and not used returning id", [fresh.id]);

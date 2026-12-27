@@ -35,7 +35,7 @@ Key environment variables (copy from [.env.example](.env.example); never commit 
 - `FIXED_NOW` — ISO-8601 clock override for tests/evals **only**. **Leave unset in production.**
 - `SIM_STEP_SEC` — seconds per order status step (default `60`).
 - `LLM_PROVIDER` — `groq` or `gemini`.
-- `GROQ_MODEL` — `openai/gpt-oss-120b` (tool-calling model used in evals) and `GROQ_API_KEY`.
+- `GROQ_MODEL` — `openai/gpt-oss-120b` (live model; main `eval/final.jsonl` run used `openai/gpt-oss-20b`, earlier `eval/baseline-corrected.jsonl` used `openai/gpt-oss-120b`) and `GROQ_API_KEY`.
 - `GEMINI_MODEL` and `GEMINI_API_KEY` (when `LLM_PROVIDER=gemini`).
 - `AGENT_MAX_STEPS` — max tool steps per chat turn (default `8`).
 - `EVAL_TOKEN_RATE_LIMIT`, `LOGIN_RATE_LIMIT`, `SIGNUP_RATE_LIMIT`, `CHAT_RATE_LIMIT` (optional overrides).

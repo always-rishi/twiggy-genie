@@ -166,13 +166,15 @@ test("profile edits invalidate previews, flag cart_issues without deleting, and 
     await s.addToCart(u, peanutDish.id, 1, "set");
     const prev = await s.preview(u);
 
-    // Budget-only change does NOT invalidate pending preview
+    // Budget-only change invalidates pending preview
     const bPatch = await fetch(`${base}/api/profile`, {
       method: "PATCH", headers: { "content-type": "application/json", cookie, "x-csrf-token": csrf },
       body: JSON.stringify({ budget: 800 }),
     });
     assert.equal(bPatch.status, 200);
-    assert.equal(((await bPatch.json()) as any).previews_invalidated, 0);
+    assert.equal(((await bPatch.json()) as any).previews_invalidated, 1);
+    await assert.rejects(() => s.place(u, prev.confirmation_id), /Invalid, expired/i);
+    const prevAfterBudget = await s.preview(u);
 
     // Adding peanut allergen invalidates preview & flags cart item without deleting it
     const aPatch = await fetch(`${base}/api/profile`, {
@@ -189,7 +191,7 @@ test("profile edits invalidate previews, flag cart_issues without deleting, and 
     // Passing stale user object (old allergens: []) still gets blocked by locked fresh DB row
     await assert.rejects(() => s.addToCart(u, peanutDish.id, 1, "add"), /peanut/i);
     await assert.rejects(() => s.preview(u), /peanut/i);
-    await assert.rejects(() => s.place(u, prev.confirmation_id), /peanut/i);
+    await assert.rejects(() => s.place(u, prevAfterBudget.confirmation_id), /peanut/i);
 
     // Address change invalidates pending preview
     const [safeDish] = await q("select d.* from dishes d join restaurants r on r.id=d.restaurant_id where r.city='Bengaluru' and r.is_open and r.open_hours='10:00-23:00' and not ('peanut'=any(d.allergens)) and d.price<=500 limit 1");
@@ -293,6 +295,35 @@ test("signup route is rate limited", async () => {
       last = r.status;
     }
     assert.equal(last, 429);
+  } finally {
+    close();
+  }
+});
+
+test("city matching is case-insensitive and stores dataset spelling", async () => {
+  const { base, close } = startServer();
+  try {
+    const evRes = await fetch(`${base}/api/eval/token`, json({ diet: "veg", allergens: [], city: "  bengaluru  " }));
+    assert.equal(evRes.status, 200);
+    const { token } = (await evRes.json()) as any;
+    const evUser = await s.authenticate(token);
+    assert.equal(evUser.city, "Bengaluru");
+
+    const su = await fetch(`${base}/api/auth/signup`, json({ email: "city-case@example.com", password: "password123", diet: "veg", city: "MUMBAI" }));
+    assert.equal(su.status, 201);
+    const suBody = (await su.json()) as any;
+    assert.equal(suBody.user.city, "Mumbai");
+
+    const patch = await fetch(`${base}/api/profile`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie: cookiePair(su), "x-csrf-token": suBody.csrf_token },
+      body: JSON.stringify({ city: "pUnE" }),
+    });
+    assert.equal(patch.status, 200);
+    assert.equal(((await patch.json()) as any).profile.city, "Pune");
+
+    const bad = await fetch(`${base}/api/eval/token`, json({ diet: "veg", allergens: [], city: "atlantis" }));
+    assert.equal(bad.status, 400);
   } finally {
     close();
   }

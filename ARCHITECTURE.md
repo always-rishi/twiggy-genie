@@ -20,7 +20,7 @@ flowchart LR
 - **API & MCP:** Express 4, official `@modelcontextprotocol/sdk` (`StreamableHTTPServerTransport` and `InMemoryTransport`), `zod` `^3.25.76`, `bcryptjs`.
 - **Database:** Neon Postgres (`pg`) when `DATABASE_URL` is set; in-memory PGlite otherwise. Versioned migrations in `schema_migrations` (`1`, `2`, `3`, `4`).
 - **Genie web app (`web/`):** Next.js 15 App Router, React 19, `compress: false`, `/api/*` rewrite to `API_URL`.
-- **LLM:** Vercel AI SDK (`ai@7`), `@ai-sdk/groq` (`openai/gpt-oss-120b` in evals) or `@ai-sdk/google`, selected by `LLM_PROVIDER`.
+- **LLM:** Vercel AI SDK (`ai@7`), `@ai-sdk/groq` (`openai/gpt-oss-120b` live; `eval/final.jsonl` used `openai/gpt-oss-20b`, `eval/baseline-corrected.jsonl` used `openai/gpt-oss-120b`) or `@ai-sdk/google`, selected by `LLM_PROVIDER`.
 
 ## Data model
 | Table | Holds |

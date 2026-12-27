@@ -53,6 +53,12 @@ test("safety and confirmation over real MCP", async () => {
   assert.equal(blocked.isError, true);
   assert.match(blocked.content[0].text, /default budget of ₹500.*ask the user.*max_total=/i);
 
+  // max_total must be positive on MCP preview_order
+  for (const badMax of [0, -100]) {
+    const neg = await bCall("preview_order", { max_total: badMax });
+    assert.equal(neg.isError, true, `expected max_total=${badMax} to fail`);
+  }
+
   const allowed = await bCall("preview_order", { max_total: added.total });
   assert.equal(Boolean(allowed.isError), false);
   assert.equal(allowed.structuredContent.total, added.total);
