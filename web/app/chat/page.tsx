@@ -510,28 +510,68 @@ export default function ChatPage() {
             {canMic && (
               <button
                 type="button"
-                className={`secondary voice-btn${listening ? " voice-active" : ""}`}
+                className={`secondary icon-btn voice-btn${listening ? " voice-active" : ""}`}
                 onClick={toggleMic}
                 disabled={streaming}
                 aria-label={listening ? "Stop listening" : "Speak order"}
                 title={listening ? "Stop listening" : "Speak order (fills input, review before sending)"}
               >
-                {listening ? "Stop" : "Mic"}
+                {listening ? (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="6" width="12" height="12" rx="2" />
+                  </svg>
+                ) : (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="9" y="2" width="6" height="12" rx="3" />
+                    <path d="M5 10a7 7 0 0 0 14 0" />
+                    <line x1="12" y1="17" x2="12" y2="22" />
+                    <line x1="8" y1="22" x2="16" y2="22" />
+                  </svg>
+                )}
               </button>
             )}
             {canSpeak && (
               <button
                 type="button"
-                className={`secondary voice-btn${speakReplies ? " voice-on" : ""}`}
+                className={`secondary icon-btn voice-btn${speakReplies ? " voice-on" : ""}`}
                 onClick={() => setSpeakReplies((v) => !v)}
                 aria-pressed={speakReplies}
                 aria-label={speakReplies ? "Mute replies" : "Read replies aloud"}
                 title={speakReplies ? "Read replies aloud: on" : "Read replies aloud: off"}
               >
-                {speakReplies ? "Speaker on" : "Speaker"}
+                {speakReplies ? (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                  </svg>
+                ) : (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                    <line x1="22" y1="9" x2="16" y2="15" />
+                    <line x1="16" y1="9" x2="22" y2="15" />
+                  </svg>
+                )}
               </button>
             )}
-            <button type="submit" disabled={streaming || !input.trim()}>{streaming ? "Sending..." : "Send"}</button>
+            <button
+              type="submit"
+              className="icon-btn"
+              disabled={streaming || !input.trim()}
+              aria-label={streaming ? "Sending" : "Send"}
+              title={streaming ? "Sending..." : "Send"}
+            >
+              {streaming ? (
+                <svg className="spin" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                </svg>
+              ) : (
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <line x1="22" y1="2" x2="11" y2="13" />
+                  <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                </svg>
+              )}
+            </button>
           </form>
         </section>
 
